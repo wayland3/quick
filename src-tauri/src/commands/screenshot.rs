@@ -1,0 +1,99 @@
+// 截图 IPC
+//
+// 命令只做参数校验与编排，采集/状态在 services::screenshot。
+
+use crate::error::AppError;
+use crate::models::ScreenshotPayload;
+use crate::platform::clipboard::{ClipboardContent, ImageFormat};
+use crate::services::screenshot::{decode_png_base64, ScreenshotManager};
+use std::path::PathBuf;
+use tauri::Manager;
+
+#[tauri::command]
+pub async fn screenshot_payload(
+    app: tauri::AppHandle,
+    shot_id: u64,
+) -> Result<Option<ScreenshotPayload>, AppError> {
+    Ok(app.state::<ScreenshotManager>().payload(shot_id))
+}
+
+#[tauri::command]
+pub async fn screenshot_ui_ready(app: tauri::AppHandle, shot_id: u64) -> Result<(), AppError> {
+    app.state::<ScreenshotManager>().mark_ready(shot_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn screenshot_copy(
+    app: tauri::AppHandle,
+    shot_id: u64,
+    png_base64: String,
+) -> Result<(), AppError> {
+    let manager = app.state::<ScreenshotManager>();
+    if !manager.contains(shot_id) {
+        log::debug!("screenshot_copy: stale shot {}", shot_id);
+        return Ok(());
+    }
+
+    let png = decode_png_base64(&png_base64)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::clipboard::write_clipboard_content(&ClipboardContent::Image {
+            data: png,
+            format: ImageFormat::Png,
+        })
+    })
+    .await
+    .map_err(|error| AppError::Internal(format!("clipboard task failed: {}", error)))??;
+
+    manager.finish(&app, shot_id)
+}
+
+#[tauri::command]
+pub async fn screenshot_save(
+    app: tauri::AppHandle,
+    shot_id: u64,
+    png_base64: String,
+    path: String,
+) -> Result<(), AppError> {
+    let manager = app.state::<ScreenshotManager>();
+    if !manager.contains(shot_id) {
+        log::debug!("screenshot_save: stale shot {}", shot_id);
+        return Ok(());
+    }
+
+    let png = decode_png_base64(&png_base64)?;
+    let path = PathBuf::from(path);
+    if path.file_name().is_none() {
+        return Err(AppError::ScreenshotSaveFailed("保存路径为空".into()));
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                return Err(AppError::ScreenshotSaveFailed(format!(
+                    "目录不存在：{}",
+                    parent.display()
+                )));
+            }
+        }
+        std::fs::write(&path, png).map_err(|error| {
+            AppError::ScreenshotSaveFailed(format!("写入 {} 失败：{}", path.display(), error))
+        })
+    })
+    .await
+    .map_err(|error| AppError::Internal(format!("save task failed: {}", error)))??;
+
+    manager.finish(&app, shot_id)
+}
+
+#[tauri::command]
+pub async fn screenshot_cancel(app: tauri::AppHandle, shot_id: u64) -> Result<(), AppError> {
+    app.state::<ScreenshotManager>().finish(&app, shot_id)
+}
+
+/// 保存对话框打开期间暂停失焦取消
+#[tauri::command]
+pub async fn screenshot_set_modal(app: tauri::AppHandle, active: bool) -> Result<(), AppError> {
+    app.state::<ScreenshotManager>().set_modal(active);
+    Ok(())
+}

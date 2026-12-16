@@ -31,6 +31,18 @@ pub enum AppError {
     #[error("设置值不合法")]
     SettingsInvalid(String),
 
+    #[error("截图失败，请查看日志后重试")]
+    ScreenshotCapture,
+
+    #[error("当前桌面环境不支持截图，请切换到 X11 会话或使用系统截图工具")]
+    ScreenshotUnsupported,
+
+    #[error("截图数据过大，无法处理")]
+    ScreenshotTooLarge,
+
+    #[error("保存截图失败：{0}")]
+    ScreenshotSaveFailed(String),
+
     #[error("{0}")]
     LaunchFailed(String),
 
@@ -70,6 +82,10 @@ impl Serialize for AppError {
             AppError::SettingsInvalid(reason) => {
                 ("settings.invalid", format!("设置不合法：{}", reason))
             }
+            AppError::ScreenshotCapture => ("screenshot.capture_failed", self.to_string()),
+            AppError::ScreenshotUnsupported => ("screenshot.unsupported", self.to_string()),
+            AppError::ScreenshotTooLarge => ("screenshot.too_large", self.to_string()),
+            AppError::ScreenshotSaveFailed(_) => ("screenshot.save_failed", self.to_string()),
             AppError::LaunchFailed(reason) => ("launcher.launch_failed", reason.clone()),
             AppError::Internal(_) => ("internal", self.to_string()),
         };

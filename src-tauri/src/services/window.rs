@@ -32,6 +32,7 @@ pub enum HideReason {
     Blur,        // 失焦隐藏，不带恢复
     ModeSwitch,  // 模式切换，不带恢复
     Launch,      // 打开应用后隐藏，不恢复焦点（让新应用留在前台）
+    Screenshot,  // 进入截图：立即隐藏，不恢复焦点（由截图窗口接管）
 }
 
 fn detail_hide_checks_blur_setting(reason: HideReason) -> bool {
@@ -66,6 +67,16 @@ pub struct OverlayManager {
     prev_window: Arc<Mutex<Option<ForegroundWindow>>>,
     /// 粘贴流程互斥：并发激活直接拒绝第二次
     paste_lock: Arc<Mutex<()>>,
+    /// 上次派发过的窗口尺寸与位置（逻辑像素）：避免每次显示重复设置
+    last_geometry: Arc<Mutex<Option<OverlayGeometry>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverlayGeometry {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
 }
 
 /// 粘贴前恢复焦点的结果
@@ -88,15 +99,17 @@ impl OverlayManager {
             prefers_reduced_motion: Arc::new(Mutex::new(false)),
             prev_window: Arc::new(Mutex::new(None)),
             paste_lock: Arc::new(Mutex::new(())),
+            last_geometry: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn show(&self, window: &WebviewWindow, mode: OverlayMode) -> Result<(), AppError> {
-        self.show_inner(window, mode, None, None, true)
+        self.show_inner(window, mode, None, None, true).map(|_| ())
     }
 
     pub(crate) fn reveal_launcher(&self, window: &WebviewWindow) -> Result<(), AppError> {
         self.show_inner(window, OverlayMode::Launcher, None, None, false)
+            .map(|_| ())
     }
 
     pub(crate) fn hotkey_snapshot(&self) -> Result<(OverlayState, u64), AppError> {
@@ -118,13 +131,14 @@ impl OverlayManager {
             .map_err(|_| AppError::Internal("overlay state lock poisoned".into()))
     }
 
+    /// 热键入口：返回本次显示对应的 revision；未显示（切换关闭/过期/忽略）返回 None
     pub(crate) fn show_from_hotkey(
         &self,
         window: &WebviewWindow,
         mode: OverlayMode,
         revision: u64,
         prefill: Option<String>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Option<u64>, AppError> {
         self.show_inner(window, mode, Some(revision), prefill, true)
     }
 
@@ -135,15 +149,21 @@ impl OverlayManager {
         expected_revision: Option<u64>,
         prefill: Option<String>,
         toggle: bool,
-    ) -> Result<(), AppError> {
+    ) -> Result<Option<u64>, AppError> {
+        // 截图进行中禁止打开浮层：全屏截图窗口之上叠浮层会导致焦点错乱
+        if crate::services::screenshot::is_active(window.app_handle()) {
+            log::debug!("overlay: show ignored during screenshot");
+            return Ok(None);
+        }
+
         let mut state = self.lock_state()?;
         let revision = self.revision();
         if !self.matches_revision(expected_revision) {
-            log::info!("overlay: ignoring stale hotkey result");
-            return Ok(());
+            log::debug!("overlay: ignoring stale hotkey result");
+            return Ok(None);
         }
 
-        log::info!("show: current state is {:?}", *state);
+        log::debug!("show: current state is {:?}", *state);
 
         // 状态机转换
         match *state {
@@ -156,12 +176,12 @@ impl OverlayManager {
                 if *current == Some(mode) {
                     if !toggle {
                         window.set_focus()?;
-                        return Ok(());
+                        return Ok(None);
                     }
-                    log::info!("show: same mode, will hide");
+                    log::debug!("show: same mode, will hide");
                     drop(state);
                     drop(current);
-                    return self.hide_if_current(
+                    self.hide_if_current(
                         window,
                         if expected_revision.is_some() {
                             HideReason::Hotkey
@@ -169,20 +189,21 @@ impl OverlayManager {
                             HideReason::ModeSwitch
                         },
                         Some(revision),
-                    );
+                    )?;
+                    return Ok(None);
                 }
-                log::info!("show: different mode, will switch");
+                log::debug!("show: different mode, will switch");
                 // 不同 mode，直接切换（不 capture，浮层已是前台）
             }
             OverlayState::Hiding => {
-                log::info!("show: waiting for hide and focus restoration");
-                return Ok(());
+                log::debug!("show: waiting for hide and focus restoration");
+                return Ok(None);
             }
             OverlayState::Hidden => {
-                log::info!("show: state is Hidden, will show normally");
+                log::debug!("show: state is Hidden, will show normally");
                 // 正常显示：capture 前台窗口
                 let prev = capture_foreground().filter(|prev| prev.pid != std::process::id());
-                log::info!(
+                log::debug!(
                     "overlay show: captured_prev={}, elevated={}",
                     prev.is_some(),
                     prev.as_ref()
@@ -205,15 +226,24 @@ impl OverlayManager {
             VerticalAlign::Offset(0.2),
         );
 
-        // 设置窗口位置和大小（逻辑像素）
-        window.set_size(tauri::LogicalSize::new(width, height))?;
-        window.set_position(tauri::LogicalPosition::new(x, y))?;
+        // 设置窗口位置和大小（逻辑像素）：几何未变化时跳过，避免每次热键都触发重排
+        let geometry = window_geometry_for_panel(x, y, width, height);
+        let geometry_changed = match self.last_geometry.lock() {
+            Ok(last) => *last != Some(geometry),
+            Err(_) => true,
+        };
+        if geometry_changed {
+            window.set_size(tauri::LogicalSize::new(geometry.width, geometry.height))?;
+            window.set_position(tauri::LogicalPosition::new(geometry.x, geometry.y))?;
+            if let Ok(mut last) = self.last_geometry.lock() {
+                *last = Some(geometry);
+            }
+        }
 
         window.show()?;
         if let Err(e) = window.set_ignore_cursor_events(false) {
             log::warn!("show: set_ignore_cursor_events(false) failed: {}", e);
         }
-        #[cfg(not(target_os = "linux"))]
         let _ = window.set_focus();
 
         // 更新状态
@@ -234,15 +264,8 @@ impl OverlayManager {
 
         // 发送事件
         let _ = window.emit("overlay://shown", mode.as_str());
-        if let Some(text) = prefill {
-            let event = match mode {
-                OverlayMode::Launcher => Some("launcher://prefill"),
-                OverlayMode::Convert => Some("convert://prefill"),
-                OverlayMode::Clipboard => None,
-            };
-            if let Some(event) = event {
-                let _ = window.emit(event, text);
-            }
+        if let (Some(text), Some(event)) = (prefill, prefill_event(mode)) {
+            let _ = window.emit(event, text);
         }
         if mode != OverlayMode::Convert {
             crate::services::jsondetail::hide_detail_window(window.app_handle(), false);
@@ -253,11 +276,14 @@ impl OverlayManager {
             let window = window.clone();
             let state = Arc::clone(&self.state);
             let revision = Arc::clone(&self.revision);
+            // 立即聚焦已经发出；50ms 后仅在仍未获得焦点时兜底一次，
+            // 不再把正常路径的输入焦点硬延迟 50ms。
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 if let Ok(state) = state.lock() {
                     if revision.load(Ordering::Relaxed) == shown_revision
                         && should_hide_on_blur(*state)
+                        && !window.is_focused().unwrap_or(false)
                     {
                         let _ = window.set_focus();
                     }
@@ -279,7 +305,31 @@ impl OverlayManager {
             });
         }
 
-        Ok(())
+        Ok(Some(shown_revision))
+    }
+
+    /// 异步预填：仅当浮层仍是同一次显示且模式一致时才发送预填事件。
+    pub(crate) fn deliver_prefill(
+        &self,
+        window: &WebviewWindow,
+        mode: OverlayMode,
+        revision: u64,
+        text: &str,
+    ) -> Result<bool, AppError> {
+        {
+            let state = self.lock_state()?;
+            let current_mode = *self
+                .current_mode
+                .lock()
+                .map_err(|_| AppError::Internal("lock poisoned".into()))?;
+            if !can_apply_prefill(revision, self.revision(), *state, current_mode, mode) {
+                return Ok(false);
+            }
+        }
+        if let Some(event) = prefill_event(mode) {
+            let _ = window.emit(event, text.to_string());
+        }
+        Ok(true)
     }
 
     pub fn hide(&self, window: &WebviewWindow, reason: HideReason) -> Result<(), AppError> {
@@ -336,7 +386,7 @@ impl OverlayManager {
             let window_clone = window.clone();
             std::thread::spawn(move || {
                 if animate {
-                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    std::thread::sleep(std::time::Duration::from_millis(OVERLAY_HIDE_ANIMATION_MS));
                     if let Err(error) = hide_overlay_window(&window_clone) {
                         log::warn!("overlay: delayed hide failed: {}", error);
                         if let Ok(mut state) = state_clone.lock() {
@@ -478,19 +528,23 @@ impl OverlayManager {
         };
         let (x, y, effective_width, _) =
             calculate_overlay_position(monitor.work_area(), width, clamped_height, vertical);
+        let geometry = window_geometry_for_panel(x, y, effective_width, clamped_height);
 
         // 尺寸没变就什么都不做：避免重复的窗口操作与 WebView 重排竞争
         if let Ok(current) = window.inner_size() {
             let scale = monitor.scale_factor;
             let current_width = (current.width as f64 / scale) as u32;
             let current_height = (current.height as f64 / scale) as u32;
-            if current_width == effective_width && current_height == clamped_height {
+            if current_width == geometry.width && current_height == geometry.height {
                 return Ok(());
             }
         }
 
-        window.set_size(tauri::LogicalSize::new(effective_width, clamped_height))?;
-        window.set_position(tauri::LogicalPosition::new(x, y))?;
+        window.set_size(tauri::LogicalSize::new(geometry.width, geometry.height))?;
+        window.set_position(tauri::LogicalPosition::new(geometry.x, geometry.y))?;
+        if let Ok(mut last) = self.last_geometry.lock() {
+            *last = Some(geometry);
+        }
 
         Ok(())
     }
@@ -544,6 +598,26 @@ impl OverlayManager {
     }
 }
 
+fn prefill_event(mode: OverlayMode) -> Option<&'static str> {
+    match mode {
+        OverlayMode::Launcher => Some("launcher://prefill"),
+        OverlayMode::Convert => Some("convert://prefill"),
+        OverlayMode::Clipboard => None,
+    }
+}
+
+fn can_apply_prefill(
+    expected_revision: u64,
+    current_revision: u64,
+    state: OverlayState,
+    current_mode: Option<OverlayMode>,
+    mode: OverlayMode,
+) -> bool {
+    expected_revision == current_revision
+        && matches!(state, OverlayState::Showing | OverlayState::Shown)
+        && current_mode == Some(mode)
+}
+
 fn hide_overlay_window(window: &WebviewWindow) -> Result<(), AppError> {
     window.hide()?;
     if let Err(error) = window.set_ignore_cursor_events(true) {
@@ -556,6 +630,24 @@ fn hide_overlay_window(window: &WebviewWindow) -> Result<(), AppError> {
 const OVERLAY_WIDTH: u32 = 640;
 /// 普通模式高度
 const OVERLAY_NORMAL_HEIGHT: u32 = 480;
+/// 面板四周的透明留白（逻辑像素）：窗口本身透明，留白用于绘制柔和阴影
+const OVERLAY_SHADOW_PADDING: u32 = 28;
+/// 关闭动画时长：与前端退场动画一致，后端只负责延时隐藏
+const OVERLAY_HIDE_ANIMATION_MS: u64 = 90;
+
+/// 面板几何（工作区坐标，逻辑像素）换算为窗口几何
+///
+/// 窗口比面板四周各大 `OVERLAY_SHADOW_PADDING`，面板位置与尺寸保持不变，
+/// 因此位置计算与前端布局逻辑不受影响。
+fn window_geometry_for_panel(x: i32, y: i32, width: u32, height: u32) -> OverlayGeometry {
+    let pad = OVERLAY_SHADOW_PADDING as i32;
+    OverlayGeometry {
+        x: x - pad,
+        y: y - pad,
+        width: width + OVERLAY_SHADOW_PADDING * 2,
+        height: height + OVERLAY_SHADOW_PADDING * 2,
+    }
+}
 
 /// 计算浮层 resize 后的高度与宽度（纯函数）
 ///
@@ -623,6 +715,67 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(non_snake_case)]
+    fn 异步预填只接受同一次显示且仍在显示中的结果() {
+        assert!(can_apply_prefill(
+            7,
+            7,
+            OverlayState::Shown,
+            Some(OverlayMode::Launcher),
+            OverlayMode::Launcher
+        ));
+        assert!(can_apply_prefill(
+            7,
+            7,
+            OverlayState::Showing,
+            Some(OverlayMode::Convert),
+            OverlayMode::Convert
+        ));
+        assert!(!can_apply_prefill(
+            6,
+            7,
+            OverlayState::Shown,
+            Some(OverlayMode::Launcher),
+            OverlayMode::Launcher
+        ));
+        assert!(!can_apply_prefill(
+            7,
+            7,
+            OverlayState::Hidden,
+            Some(OverlayMode::Launcher),
+            OverlayMode::Launcher
+        ));
+        assert!(!can_apply_prefill(
+            7,
+            7,
+            OverlayState::Shown,
+            Some(OverlayMode::Launcher),
+            OverlayMode::Convert
+        ));
+        assert!(!can_apply_prefill(
+            7,
+            7,
+            OverlayState::Hiding,
+            Some(OverlayMode::Launcher),
+            OverlayMode::Launcher
+        ));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 预填事件只对启动器和转换生效() {
+        assert_eq!(
+            prefill_event(OverlayMode::Launcher),
+            Some("launcher://prefill")
+        );
+        assert_eq!(
+            prefill_event(OverlayMode::Convert),
+            Some("convert://prefill")
+        );
+        assert_eq!(prefill_event(OverlayMode::Clipboard), None);
+    }
+
+    #[test]
     fn 自身窗口之间切换焦点不隐藏() {
         assert!(!should_hide_for_focus(true, false, true));
         assert!(!should_hide_for_focus(false, true, true));
@@ -666,6 +819,16 @@ mod tests {
         assert_eq!(manager.get_state(), OverlayState::Hidden);
         assert!(!manager.matches_revision(Some(revision)));
         assert!(manager.matches_revision(None));
+    }
+
+    #[test]
+    fn 窗口几何在面板四周留出阴影留白() {
+        let geometry = window_geometry_for_panel(100, 200, 640, 480);
+        let pad = OVERLAY_SHADOW_PADDING as i32;
+        assert_eq!(geometry.x, 100 - pad);
+        assert_eq!(geometry.y, 200 - pad);
+        assert_eq!(geometry.width, 640 + OVERLAY_SHADOW_PADDING * 2);
+        assert_eq!(geometry.height, 480 + OVERLAY_SHADOW_PADDING * 2);
     }
 
     #[test]
@@ -836,12 +999,13 @@ mod tests {
             HideReason::Blur,
             HideReason::ModeSwitch,
             HideReason::Launch,
+            HideReason::Screenshot,
         ];
 
         // 确保所有变体都可以创建和比较
         assert_eq!(HideReason::UserCommand, HideReason::UserCommand);
         assert_ne!(HideReason::UserCommand, HideReason::Blur);
-        assert_eq!(reasons.len(), 4);
+        assert_eq!(reasons.len(), 5);
     }
 
     #[test]
@@ -851,6 +1015,7 @@ mod tests {
             HideReason::UserCommand,
             HideReason::ModeSwitch,
             HideReason::Launch,
+            HideReason::Screenshot,
         ] {
             assert!(!detail_hide_checks_blur_setting(reason));
         }

@@ -3123,6 +3123,7 @@ name = "quick"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "base64 0.23.1",
  "chrono",
  "dirs 7.0.0",
  "enigo",
@@ -3147,6 +3148,7 @@ dependencies = [
  "urlencoding",
  "windows 0.62.2",
  "x11-clipboard",
+ "x11rb",
 ]
 
 [[package]]

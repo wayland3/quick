@@ -7,10 +7,11 @@ use crate::error::AppError;
 use crate::models::{AppIndexRebuildResult, LauncherQueryResult};
 use crate::services::appindex::{rebuild_index, IndexRebuildLock};
 use crate::services::commands::BuiltinCommand;
+use crate::services::launcher_cache::LauncherCache;
 use crate::services::ranking::{self, DEFAULT_LIMIT, MAX_LIMIT};
-use crate::services::storage::{ClipboardStorage, DbPath, UsageStat};
+use crate::services::settings_cache::SettingsCache;
+use crate::services::storage::{ClipboardStorage, DbPath};
 use crate::services::window::{HideReason, OverlayManager};
-use std::collections::HashMap;
 use tauri::Manager;
 
 /// 全量重建应用索引，返回写入条数（内容未变化时跳过写库）
@@ -25,11 +26,16 @@ pub async fn app_index_rebuild(app: tauri::AppHandle) -> Result<AppIndexRebuildR
         .map(|state| state.inner().clone())
         .unwrap_or_default();
 
-    let count = tauri::async_runtime::spawn_blocking(move || rebuild_index(&db_path, &lock))
-        .await
-        .map_err(|error| {
-            AppError::Internal(format!("app index rebuild join failed: {}", error))
-        })??;
+    let cache = app.state::<LauncherCache>().inner().clone();
+    let count = tauri::async_runtime::spawn_blocking(move || -> Result<usize, AppError> {
+        let count = rebuild_index(&db_path, &lock)?;
+        if let Err(error) = cache.reload(&db_path) {
+            log::warn!("launcher cache reload after rebuild failed: {}", error);
+        }
+        Ok(count)
+    })
+    .await
+    .map_err(|error| AppError::Internal(format!("app index rebuild join failed: {}", error)))??;
 
     Ok(AppIndexRebuildResult { count })
 }
@@ -52,12 +58,20 @@ pub async fn launcher_query(
         .try_state::<DbPath>()
         .map(|state| state.as_path().to_path_buf())
         .ok_or_else(|| AppError::Storage("数据库尚未就绪".to_string()))?;
+    let launcher_cache = app.state::<LauncherCache>().inner().clone();
+    let settings_cache = app.state::<SettingsCache>().inner().clone();
+    let cache_db_path = db_path.clone();
 
-    // 读取设置
-    let settings = {
-        let storage = ClipboardStorage::open_readonly_at(&db_path)?;
-        storage.load_settings()
-    };
+    // 从内存缓存读索引快照与设置；仅首次 / 重建后回源数据库
+    let (snapshot, settings) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<_, AppError> {
+            let snapshot = launcher_cache.snapshot(&cache_db_path)?;
+            let settings = settings_cache.get_or_load(&cache_db_path);
+            Ok((snapshot, settings))
+        })
+        .await
+        .map_err(|error| AppError::Internal(format!("launcher cache join failed: {}", error)))??;
+
     let translate_enable = settings.translate_enabled;
     let search_enable = settings.search_enabled;
     let app_limit = settings.launcher_app_limit as usize;
@@ -79,14 +93,6 @@ pub async fn launcher_query(
     };
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let storage = ClipboardStorage::open_readonly_at(&db_path)?;
-        let rows = storage.load_app_index()?;
-        let usage: HashMap<String, UsageStat> = storage
-            .load_usage_stats()?
-            .into_iter()
-            .map(|stat| (stat.key.clone(), stat))
-            .collect();
-
         // 计算各部分配额：应用+翻译+搜索 ≤ 10
         let total_limit: usize = 10;
         let translate_cost = if translate_enable { 1 } else { 0 };
@@ -100,7 +106,13 @@ pub async fn launcher_query(
             .max(3);
         let apps_limit = app_limit.min(apps_cap).min(limit);
 
-        let mut items = ranking::rank_apps(&query, &rows, &usage, now_ms(), apps_limit);
+        let mut items = ranking::rank_apps(
+            &query,
+            snapshot.rows.as_slice(),
+            snapshot.usage.as_ref(),
+            now_ms(),
+            apps_limit,
+        );
         // icon 存的是缓存相对路径，前端 convertFileSrc 需要绝对路径
         if let Some(data_dir) = db_path.parent() {
             for item in items.iter_mut() {
@@ -297,16 +309,16 @@ async fn execute_search(app: &tauri::AppHandle, key: &str) -> Result<(), AppErro
         .map_err(|_| AppError::LaunchFailed("搜索引擎索引格式错误".to_string()))?;
     let query = parts[2];
 
-    // 从设置中读取搜索引擎列表
+    // 从设置缓存读取搜索引擎列表
     let db_path = app
         .try_state::<DbPath>()
         .map(|state| state.as_path().to_path_buf())
         .ok_or_else(|| AppError::Storage("数据库尚未就绪".to_string()))?;
-
-    let settings = {
-        let storage = ClipboardStorage::open_readonly_at(&db_path)?;
-        storage.load_settings()
-    };
+    let settings_cache = app.state::<SettingsCache>().inner().clone();
+    let settings =
+        tauri::async_runtime::spawn_blocking(move || settings_cache.get_or_load(&db_path))
+            .await
+            .map_err(|error| AppError::Internal(format!("load settings join failed: {}", error)))?;
 
     let engine = settings
         .search_engines
@@ -391,10 +403,14 @@ async fn execute_launch(
         .try_state::<DbPath>()
         .map(|state| state.as_path().to_path_buf())
     {
+        let usage_cache = app.state::<LauncherCache>().inner().clone();
         tauri::async_runtime::spawn(async move {
             let result = tauri::async_runtime::spawn_blocking(move || -> Result<(), AppError> {
                 let mut storage = ClipboardStorage::open_write_at(&path)?;
-                storage.bump_usage(&usage_key, "app", now_ms())
+                let used_at = now_ms();
+                storage.bump_usage(&usage_key, "app", used_at)?;
+                usage_cache.record_usage(&usage_key, used_at);
+                Ok(())
             })
             .await;
             match result {
@@ -459,9 +475,16 @@ async fn execute_builtin_command(
                 .try_state::<IndexRebuildLock>()
                 .map(|state| state.inner().clone())
                 .unwrap_or_default();
-            tauri::async_runtime::spawn_blocking(move || rebuild_index(&db_path, &lock))
-                .await
-                .map_err(|e| AppError::Internal(format!("rebuild join failed: {}", e)))??;
+            let cache = app.state::<LauncherCache>().inner().clone();
+            tauri::async_runtime::spawn_blocking(move || -> Result<(), AppError> {
+                rebuild_index(&db_path, &lock)?;
+                if let Err(error) = cache.reload(&db_path) {
+                    log::warn!("launcher cache reload after rebuild failed: {}", error);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("rebuild join failed: {}", e)))??;
         }
         BuiltinCommand::Quit => {
             app.exit(0);

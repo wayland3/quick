@@ -7,7 +7,7 @@ mod models;
 mod platform;
 mod services;
 
-use services::hotkey::{HotkeyAction, HotkeyManager};
+use services::hotkey::{HotkeyAction, HotkeyManager, SettingsHotkey};
 use services::window::OverlayManager;
 use tauri::{Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
@@ -26,6 +26,10 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
+                // 截图进行中不抢前台
+                if services::screenshot::is_active(&app) {
+                    return;
+                }
                 if let Some(window) = app.get_webview_window("overlay") {
                     if let Err(error) = app.state::<OverlayManager>().reveal_launcher(&window) {
                         log::warn!("single-instance overlay show failed: {}", error);
@@ -80,6 +84,12 @@ pub fn run() {
             commands::clipboard::clipboard_clear,
             commands::clipboard::clipboard_activate,
             commands::clipboard::clipboard_set_restore_after_paste,
+            commands::screenshot::screenshot_payload,
+            commands::screenshot::screenshot_ui_ready,
+            commands::screenshot::screenshot_copy,
+            commands::screenshot::screenshot_save,
+            commands::screenshot::screenshot_cancel,
+            commands::screenshot::screenshot_set_modal,
             commands::settings::settings_get,
             commands::settings::settings_update,
             commands::settings::settings_reset,
@@ -90,13 +100,39 @@ pub fn run() {
             commands::convert::convert_copy,
         ])
         .manage(OverlayManager::new())
+        .manage(services::screenshot::ScreenshotManager::new())
         .manage(services::jsondetail::DetailContent::default())
         .manage(services::jsondetail::DetailVisibilityGate::default())
+        .manage(services::settings_cache::SettingsCache::new())
+        .manage(services::launcher_cache::LauncherCache::new())
         .manage(HotkeyManager::new())
         .manage(services::paste::PasteOptions::new())
         .manage(services::appindex::IndexRebuildLock::default())
         .manage(commands::launcher::LaunchGuard::default())
         .on_window_event(|window, event| {
+            if window.label() == services::screenshot::WINDOW_LABEL {
+                match event {
+                    tauri::WindowEvent::Focused(false) => {
+                        if let Some(manager) =
+                            window.app_handle().try_state::<services::screenshot::ScreenshotManager>()
+                        {
+                            manager.on_blur(window.app_handle());
+                        }
+                    }
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        // Alt+F4 / WM 关闭 = 取消，不销毁窗口（下次复用）
+                        api.prevent_close();
+                        if let Some(manager) =
+                            window.app_handle().try_state::<services::screenshot::ScreenshotManager>()
+                        {
+                            manager.cancel(window.app_handle());
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+
             // 等焦点切换结束后再检查，详情窗口与浮层之间切换不算失焦。
             if matches!(window.label(), "overlay" | "json-detail")
                 && matches!(event, tauri::WindowEvent::Focused(false))
@@ -161,6 +197,9 @@ pub fn run() {
                     crate::models::Settings::default()
                 }
             };
+            // 热键路径上的查询直接读内存缓存，不再逐次打开 SQLite
+            app.state::<services::settings_cache::SettingsCache>()
+                .set(settings.clone());
 
             // 启动热键：按存储设置注册，单个失败回退默认键；不中断启动
             let hotkey_manager = app.state::<HotkeyManager>();
@@ -215,9 +254,14 @@ pub fn run() {
                 .state::<services::appindex::IndexRebuildLock>()
                 .inner()
                 .clone();
+            let launcher_cache = app
+                .state::<services::launcher_cache::LauncherCache>()
+                .inner()
+                .clone();
             app.manage(services::appindex::IndexRefresher::start(
                 db_path.clone(),
                 rebuild_lock,
+                launcher_cache,
             ));
 
             // 翻译服务：懒加载词典，资源目录在 resources/dictionaries
@@ -247,26 +291,10 @@ fn register_startup_hotkeys(
     manager: &HotkeyManager,
     settings: &crate::models::Settings,
 ) -> Result<Vec<String>, crate::error::AppError> {
-    let bindings = [
-        (
-            HotkeyAction::Launcher,
-            settings.launcher_hotkey.as_str(),
-            "Alt+Space",
-        ),
-        (
-            HotkeyAction::Clipboard,
-            settings.clipboard_hotkey.as_str(),
-            "Alt+V",
-        ),
-        (
-            HotkeyAction::Convert,
-            settings.convert_hotkey.as_str(),
-            "Alt+Q",
-        ),
-    ];
-
     let mut failed: Vec<String> = Vec::new();
-    for (action, configured, default) in bindings {
+    for action in HotkeyAction::ALL {
+        let configured = settings.hotkey(action);
+        let default = action.default_accelerator();
         if let Ok(true) = manager.rebind(app, action, configured) {
             continue;
         }

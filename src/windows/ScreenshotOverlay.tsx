@@ -1,0 +1,887 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
+import { ipc } from '../lib/ipc';
+import type { ScreenshotPayload } from '../lib/ipc';
+import {
+  MIN_SELECTION_SIZE,
+  moveSelection,
+  normalizeSelection,
+  pointInRect,
+  resizeSelection,
+  selectionLabel,
+  toCropRect,
+  toolbarPosition,
+} from '../lib/screenshot';
+import type { Point, Rect, ResizeHandle, Size } from '../lib/screenshot';
+
+type Tool = 'select' | 'rect' | 'ellipse' | 'arrow' | 'pen' | 'text' | 'mosaic';
+
+interface ShapeBase {
+  id: number;
+  color: string;
+  width: number;
+}
+
+type Shape =
+  | (ShapeBase & { kind: 'rect'; rect: Rect })
+  | (ShapeBase & { kind: 'ellipse'; rect: Rect })
+  | (ShapeBase & { kind: 'arrow'; start: Point; end: Point })
+  | (ShapeBase & { kind: 'pen'; points: Point[] })
+  | (ShapeBase & { kind: 'text'; x: number; y: number; text: string; fontSize: number })
+  | (ShapeBase & { kind: 'mosaic'; cells: Point[] });
+
+type Drag =
+  | { kind: 'new'; start: Point }
+  | { kind: 'move'; start: Point; origin: Rect }
+  | { kind: 'resize'; start: Point; origin: Rect; handle: ResizeHandle }
+  | { kind: 'shape'; start: Point };
+
+const COLORS = [
+  '#ef4444',
+  '#f97316',
+  '#eab308',
+  '#22c55e',
+  '#3b82f6',
+  '#a855f7',
+  '#111827',
+  '#f9fafb',
+];
+
+const WIDTHS = [2, 4, 6];
+const MOSAIC_BLOCK = 12;
+const TEXT_FONT_SIZE = 16;
+
+const TOOLS: Array<{ id: Tool; label: string; title: string }> = [
+  { id: 'select', label: '↖', title: '选择 (V)' },
+  { id: 'rect', label: '▭', title: '矩形 (R)' },
+  { id: 'ellipse', label: '◯', title: '椭圆 (E)' },
+  { id: 'arrow', label: '↗', title: '箭头 (A)' },
+  { id: 'pen', label: '✎', title: '画笔 (P)' },
+  { id: 'text', label: 'T', title: '文字 (T)' },
+  { id: 'mosaic', label: '▦', title: '马赛克 (M)' },
+];
+
+const TOOL_KEYS: Record<string, Tool> = {
+  v: 'select',
+  r: 'rect',
+  e: 'ellipse',
+  a: 'arrow',
+  p: 'pen',
+  t: 'text',
+  m: 'mosaic',
+};
+
+const HANDLES: Array<{ id: ResizeHandle; x: number; y: number; cursor: string }> = [
+  { id: 'nw', x: 0, y: 0, cursor: 'nwse-resize' },
+  { id: 'n', x: 0.5, y: 0, cursor: 'ns-resize' },
+  { id: 'ne', x: 1, y: 0, cursor: 'nesw-resize' },
+  { id: 'e', x: 1, y: 0.5, cursor: 'ew-resize' },
+  { id: 'se', x: 1, y: 1, cursor: 'nwse-resize' },
+  { id: 's', x: 0.5, y: 1, cursor: 'ns-resize' },
+  { id: 'sw', x: 0, y: 1, cursor: 'nesw-resize' },
+  { id: 'w', x: 0, y: 0.5, cursor: 'ew-resize' },
+];
+
+let shapeId = 0;
+function nextShapeId(): number {
+  shapeId += 1;
+  return shapeId;
+}
+
+function arrow(ctx: CanvasRenderingContext2D, start: Point, end: Point, width: number) {
+  const angle = Math.atan2(end.y - start.y, end.x - start.x);
+  const head = Math.max(10, width * 3);
+  ctx.beginPath();
+  ctx.moveTo(end.x - head * Math.cos(angle - Math.PI / 6), end.y - head * Math.sin(angle - Math.PI / 6));
+  ctx.lineTo(end.x, end.y);
+  ctx.lineTo(end.x - head * Math.cos(angle + Math.PI / 6), end.y - head * Math.sin(angle + Math.PI / 6));
+  ctx.stroke();
+}
+
+/** 预览与导出共用：在 CSS 坐标下绘制标注 */
+function renderShapes(
+  ctx: CanvasRenderingContext2D,
+  shapes: Shape[],
+  draft: Shape | null,
+  img: HTMLImageElement | null,
+  viewport: Size,
+) {
+  const all = draft ? [...shapes, draft] : shapes;
+  if (all.length === 0) return;
+
+  let mosaicSource: HTMLCanvasElement | null = null;
+  const getMosaicSource = () => {
+    if (mosaicSource || !img) return mosaicSource;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.ceil(viewport.width / MOSAIC_BLOCK));
+    canvas.height = Math.max(1, Math.ceil(viewport.height / MOSAIC_BLOCK));
+    const mctx = canvas.getContext('2d');
+    if (mctx) {
+      mctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      mosaicSource = canvas;
+    }
+    return mosaicSource;
+  };
+
+  for (const shape of all) {
+    ctx.strokeStyle = shape.color;
+    ctx.fillStyle = shape.color;
+    ctx.lineWidth = shape.width;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    switch (shape.kind) {
+      case 'rect':
+        ctx.strokeRect(shape.rect.x, shape.rect.y, shape.rect.width, shape.rect.height);
+        break;
+      case 'ellipse': {
+        const cx = shape.rect.x + shape.rect.width / 2;
+        const cy = shape.rect.y + shape.rect.height / 2;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, shape.rect.width / 2, shape.rect.height / 2, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        break;
+      }
+      case 'arrow':
+        ctx.beginPath();
+        ctx.moveTo(shape.start.x, shape.start.y);
+        ctx.lineTo(shape.end.x, shape.end.y);
+        ctx.stroke();
+        arrow(ctx, shape.start, shape.end, shape.width);
+        break;
+      case 'pen':
+        if (shape.points.length > 1) {
+          const first = shape.points[0];
+          if (!first) break;
+          ctx.beginPath();
+          ctx.moveTo(first.x, first.y);
+          for (const point of shape.points.slice(1)) {
+            ctx.lineTo(point.x, point.y);
+          }
+          ctx.stroke();
+        }
+        break;
+      case 'text': {
+        ctx.font = `${shape.fontSize}px system-ui, -apple-system, "Segoe UI", sans-serif`;
+        ctx.textBaseline = 'top';
+        shape.text.split('\n').forEach((line, index) => {
+          ctx.fillText(line, shape.x, shape.y + index * shape.fontSize * 1.3);
+        });
+        break;
+      }
+      case 'mosaic': {
+        const source = getMosaicSource();
+        if (!source) break;
+        ctx.imageSmoothingEnabled = false;
+        for (const cell of shape.cells) {
+          ctx.drawImage(
+            source,
+            cell.x / MOSAIC_BLOCK,
+            cell.y / MOSAIC_BLOCK,
+            1,
+            1,
+            cell.x,
+            cell.y,
+            MOSAIC_BLOCK,
+            MOSAIC_BLOCK,
+          );
+        }
+        break;
+      }
+    }
+  }
+}
+
+function createShape(tool: Tool, start: Point, color: string, width: number): Shape | null {
+  switch (tool) {
+    case 'rect':
+      return { id: nextShapeId(), kind: 'rect', rect: { x: start.x, y: start.y, width: 0, height: 0 }, color, width };
+    case 'ellipse':
+      return {
+        id: nextShapeId(),
+        kind: 'ellipse',
+        rect: { x: start.x, y: start.y, width: 0, height: 0 },
+        color,
+        width,
+      };
+    case 'arrow':
+      return { id: nextShapeId(), kind: 'arrow', start, end: start, color, width };
+    case 'pen':
+      return { id: nextShapeId(), kind: 'pen', points: [start], color, width };
+    case 'mosaic':
+      return {
+        id: nextShapeId(),
+        kind: 'mosaic',
+        cells: [snapCell(start)],
+        color,
+        width,
+      };
+    default:
+      return null;
+  }
+}
+
+function snapCell(point: Point): Point {
+  return {
+    x: Math.floor(point.x / MOSAIC_BLOCK) * MOSAIC_BLOCK,
+    y: Math.floor(point.y / MOSAIC_BLOCK) * MOSAIC_BLOCK,
+  };
+}
+
+function updateDraftShape(draft: Shape, start: Point, point: Point, viewport: Size): Shape {
+  switch (draft.kind) {
+    case 'rect':
+    case 'ellipse':
+      return { ...draft, rect: normalizeSelection(start, point, viewport) };
+    case 'arrow':
+      return { ...draft, end: point };
+    case 'pen': {
+      const last = draft.points[draft.points.length - 1];
+      if (last && Math.hypot(point.x - last.x, point.y - last.y) < 2) return draft;
+      return { ...draft, points: [...draft.points, point] };
+    }
+    case 'mosaic': {
+      const cell = snapCell(point);
+      if (draft.cells.some((item) => item.x === cell.x && item.y === cell.y)) return draft;
+      return { ...draft, cells: [...draft.cells, cell] };
+    }
+    default:
+      return draft;
+  }
+}
+
+function isMeaningfulShape(shape: Shape): boolean {
+  switch (shape.kind) {
+    case 'rect':
+    case 'ellipse':
+      return shape.rect.width >= 2 && shape.rect.height >= 2;
+    case 'arrow':
+      return Math.hypot(shape.end.x - shape.start.x, shape.end.y - shape.start.y) >= 4;
+    case 'pen':
+      return shape.points.length > 1;
+    case 'mosaic':
+      return shape.cells.length > 0;
+    case 'text':
+      return shape.text.trim().length > 0;
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : '操作失败，请稍后重试';
+}
+
+export function ScreenshotOverlay() {
+  const [shot, setShot] = useState<ScreenshotPayload | null>(null);
+  const [src, setSrc] = useState('');
+  const [error, setError] = useState('');
+  const [toast, setToast] = useState('');
+  const [selection, setSelection] = useState<Rect | null>(null);
+  const [tool, setTool] = useState<Tool>('select');
+  const [color, setColor] = useState<string>(COLORS[0] ?? '#ef4444');
+  const [stroke, setStroke] = useState<number>(WIDTHS[1] ?? 4);
+  const [shapes, setShapes] = useState<Shape[]>([]);
+  const [redoStack, setRedoStack] = useState<Shape[]>([]);
+  const [draft, setDraft] = useState<Shape | null>(null);
+  const [textDraft, setTextDraft] = useState<{ x: number; y: number; value: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [viewport, setViewport] = useState<Size>(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  }));
+
+  const shotIdRef = useRef(0);
+  const imgRef = useRef<HTMLImageElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const dragRef = useRef<Drag | null>(null);
+  const draftRef = useRef<Shape | null>(null);
+  const shapesRef = useRef<Shape[]>([]);
+  const selectionRef = useRef<Rect | null>(null);
+  const shotRef = useRef<ScreenshotPayload | null>(null);
+  const busyRef = useRef(false);
+
+  useEffect(() => {
+    shapesRef.current = shapes;
+  }, [shapes]);
+  useEffect(() => {
+    selectionRef.current = selection;
+  }, [selection]);
+  useEffect(() => {
+    shotRef.current = shot;
+  }, [shot]);
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+
+  const setDraftShape = useCallback((next: Shape | null) => {
+    draftRef.current = next;
+    setDraft(next);
+  }, []);
+
+  const resetInteraction = useCallback(() => {
+    setSelection(null);
+    selectionRef.current = null;
+    setShapes([]);
+    setRedoStack([]);
+    setDraftShape(null);
+    setTextDraft(null);
+    setTool('select');
+    setError('');
+  }, [setDraftShape]);
+
+  // 加载当前截图：事件可能早于监听器，挂载后主动拉一次
+  useEffect(() => {
+    let disposed = false;
+
+    const apply = (payload: ScreenshotPayload | null) => {
+      if (disposed || !payload) return;
+      if (shotIdRef.current === payload.shot_id) return;
+      shotIdRef.current = payload.shot_id;
+      setShot(payload);
+      setSrc(`data:image/png;base64,${payload.png_base64}`);
+      resetInteraction();
+    };
+
+    ipc.screenshotPayload(0).then(apply).catch((reason) => setError(errorMessage(reason)));
+
+    const unlisten = listen<{ shot_id?: number }>('screenshot://armed', (event) => {
+      const id = event.payload?.shot_id;
+      if (!id) return;
+      ipc
+        .screenshotPayload(id)
+        .then(apply)
+        .catch((reason) => setError(errorMessage(reason)));
+    });
+
+    return () => {
+      disposed = true;
+      unlisten.then((fn) => fn());
+    };
+  }, [resetInteraction]);
+
+  useEffect(() => {
+    const onResize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // 图像解码完成后再让后端显示窗口
+  useEffect(() => {
+    if (!src || !shot) return;
+    const img = imgRef.current;
+    if (!img) return;
+    let disposed = false;
+    const ready = () => {
+      if (disposed) return;
+      ipc.screenshotUiReady(shot.shot_id).catch(() => undefined);
+    };
+    if (typeof img.decode === 'function') {
+      img.decode().then(ready).catch(ready);
+    } else {
+      ready();
+    }
+    return () => {
+      disposed = true;
+    };
+  }, [src, shot]);
+
+  // 标注层重绘
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(viewport.width * ratio));
+    canvas.height = Math.max(1, Math.round(viewport.height * ratio));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, viewport.width, viewport.height);
+    const current = selectionRef.current;
+    if (!current) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(current.x, current.y, current.width, current.height);
+    ctx.clip();
+    renderShapes(ctx, shapes, draft, imgRef.current, viewport);
+    ctx.restore();
+  }, [shapes, draft, selection, viewport, src]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(''), 3000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const cancel = useCallback(() => {
+    const id = shotIdRef.current;
+    if (!id) return;
+    ipc.screenshotCancel(id).catch((reason) => setToast(errorMessage(reason)));
+  }, []);
+
+  const exportPng = useCallback((): string | null => {
+    const currentShot = shotRef.current;
+    const currentSelection = selectionRef.current;
+    const img = imgRef.current;
+    if (!currentShot || !currentSelection || !img) return null;
+
+    const scaleX = currentShot.width / viewport.width;
+    const scaleY = currentShot.height / viewport.height;
+    const crop = toCropRect(currentSelection, scaleX, scaleY, {
+      width: currentShot.width,
+      height: currentShot.height,
+    });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = crop.width;
+    canvas.height = crop.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.drawImage(
+      img,
+      crop.x,
+      crop.y,
+      crop.width,
+      crop.height,
+      0,
+      0,
+      crop.width,
+      crop.height,
+    );
+
+    ctx.save();
+    ctx.translate(-crop.x, -crop.y);
+    ctx.scale(scaleX, scaleY);
+    renderShapes(ctx, shapesRef.current, null, img, viewport);
+    ctx.restore();
+
+    const dataUrl = canvas.toDataURL('image/png');
+    return dataUrl.split(',')[1] ?? null;
+  }, [viewport]);
+
+  const copy = useCallback(async () => {
+    if (busyRef.current) return;
+    const id = shotIdRef.current;
+    const png = exportPng();
+    if (!id || !png) {
+      setToast('请先框选区域');
+      return;
+    }
+    setBusy(true);
+    try {
+      await ipc.screenshotCopy(id, png);
+    } catch (reason) {
+      setToast(errorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  }, [exportPng]);
+
+  const undo = useCallback(() => {
+    const current = shapesRef.current;
+    if (current.length === 0) return;
+    const last = current[current.length - 1];
+    if (!last) return;
+    const next = current.slice(0, -1);
+    shapesRef.current = next;
+    setShapes(next);
+    setRedoStack((stack) => [...stack, last]);
+  }, []);
+
+  const redo = useCallback(() => {
+    const last = redoStack[redoStack.length - 1];
+    if (!last) return;
+    const nextShapes = [...shapesRef.current, last];
+    shapesRef.current = nextShapes;
+    setShapes(nextShapes);
+    setRedoStack(redoStack.slice(0, -1));
+  }, [redoStack]);
+
+  const commitText = useCallback(() => {
+    const draftText = textDraft;
+    if (!draftText) return;
+    const text = draftText.value.trim();
+    if (text) {
+      const shape: Shape = {
+        id: nextShapeId(),
+        kind: 'text',
+        x: draftText.x,
+        y: draftText.y,
+        text: draftText.value,
+        color,
+        width: stroke,
+        fontSize: TEXT_FONT_SIZE,
+      };
+      const next = [...shapesRef.current, shape];
+      shapesRef.current = next;
+      setShapes(next);
+      setRedoStack([]);
+    }
+    setTextDraft(null);
+  }, [textDraft, color, stroke]);
+
+  // 键盘
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
+      if (textDraft) return;
+
+      const mod = event.ctrlKey || event.metaKey;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        cancel();
+        return;
+      }
+      if (event.key === 'Enter' || (mod && event.key.toLowerCase() === 'c')) {
+        event.preventDefault();
+        void copy();
+        return;
+      }
+      if (mod && event.key.toLowerCase() === 'z') {
+        event.preventDefault();
+        if (event.shiftKey) redo();
+        else undo();
+        return;
+      }
+      if (mod && event.key.toLowerCase() === 'y') {
+        event.preventDefault();
+        redo();
+        return;
+      }
+      const mapped = TOOL_KEYS[event.key.toLowerCase()];
+      if (mapped && !mod && !event.altKey) {
+        event.preventDefault();
+        setTool(mapped);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [cancel, copy, redo, undo, textDraft]);
+
+  const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const point = { x: event.clientX, y: event.clientY };
+
+    if (!selection || tool === 'select') {
+      if (selection && pointInRect(point, selection)) {
+        // 已开始标注：选区锁定，避免标注与选区错位
+        if (shapesRef.current.length > 0 || textDraft) return;
+        dragRef.current = { kind: 'move', start: point, origin: selection };
+      } else {
+        const nextShapes: Shape[] = [];
+        shapesRef.current = nextShapes;
+        setShapes(nextShapes);
+        setRedoStack([]);
+        setDraftShape(null);
+        setTextDraft(null);
+        const rect = { x: point.x, y: point.y, width: 0, height: 0 };
+        selectionRef.current = rect;
+        setSelection(rect);
+        dragRef.current = { kind: 'new', start: point };
+      }
+      event.currentTarget.setPointerCapture(event.pointerId);
+      return;
+    }
+
+    if (!selection || !pointInRect(point, selection)) return;
+
+    if (tool === 'text') {
+      setTextDraft({ x: point.x, y: point.y, value: '' });
+      return;
+    }
+
+    const shape = createShape(tool, point, color, stroke);
+    if (!shape) return;
+    dragRef.current = { kind: 'shape', start: point };
+    setDraftShape(shape);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const point = { x: event.clientX, y: event.clientY };
+
+    if (drag.kind === 'new') {
+      const rect = normalizeSelection(drag.start, point, viewport);
+      selectionRef.current = rect;
+      setSelection(rect);
+      return;
+    }
+    if (drag.kind === 'move') {
+      const rect = moveSelection(drag.origin, point.x - drag.start.x, point.y - drag.start.y, viewport);
+      selectionRef.current = rect;
+      setSelection(rect);
+      return;
+    }
+    if (drag.kind === 'resize') {
+      const rect = resizeSelection(
+        drag.origin,
+        drag.handle,
+        point.x - drag.start.x,
+        point.y - drag.start.y,
+        viewport,
+      );
+      selectionRef.current = rect;
+      setSelection(rect);
+      return;
+    }
+    if (drag.kind === 'shape' && draftRef.current) {
+      setDraftShape(updateDraftShape(draftRef.current, drag.start, point, viewport));
+    }
+  };
+
+  const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    dragRef.current = null;
+    if (!drag) return;
+
+    if (drag.kind === 'new') {
+      const rect = normalizeSelection(
+        drag.start,
+        { x: event.clientX, y: event.clientY },
+        viewport,
+      );
+      if (rect.width < MIN_SELECTION_SIZE || rect.height < MIN_SELECTION_SIZE) {
+        selectionRef.current = null;
+        setSelection(null);
+      } else {
+        selectionRef.current = rect;
+        setSelection(rect);
+      }
+      return;
+    }
+
+    if (drag.kind === 'shape') {
+      const shape = draftRef.current;
+      if (shape && isMeaningfulShape(shape)) {
+        const next = [...shapesRef.current, shape];
+        shapesRef.current = next;
+        setShapes(next);
+        setRedoStack([]);
+      }
+      setDraftShape(null);
+    }
+  };
+
+  const startResize = (event: React.PointerEvent<HTMLDivElement>, handle: ResizeHandle) => {
+    if (!selection) return;
+    event.stopPropagation();
+    event.preventDefault();
+    dragRef.current = {
+      kind: 'resize',
+      start: { x: event.clientX, y: event.clientY },
+      origin: selection,
+      handle,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const locked = shapes.length > 0 || textDraft !== null;
+  const toolbar = selection
+    ? toolbarPosition(selection, viewport, { width: 620, height: 84 })
+    : null;
+  const scaleX = shot ? shot.width / viewport.width : 1;
+  const scaleY = shot ? shot.height / viewport.height : 1;
+
+  return (
+    <div
+      className="relative h-screen w-screen select-none overflow-hidden bg-black"
+      style={{ cursor: selection ? (tool === 'select' ? 'default' : 'crosshair') : 'crosshair' }}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        if (textDraft) setTextDraft(null);
+        else cancel();
+      }}
+    >
+      {src ? (
+        <img
+          ref={imgRef}
+          src={src}
+          alt=""
+          draggable={false}
+          className="pointer-events-none absolute inset-0 h-full w-full"
+        />
+      ) : null}
+
+      {!selection ? <div className="pointer-events-none absolute inset-0 bg-black/30" /> : null}
+
+      {selection ? (
+        <>
+          <div
+            className="pointer-events-none absolute border border-white/90"
+            style={{
+              left: selection.x,
+              top: selection.y,
+              width: selection.width,
+              height: selection.height,
+              boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.45)',
+            }}
+          />
+          {selection.width > 0 && selection.height > 0 ? (
+            <div
+              className="pointer-events-none absolute rounded-sm bg-black/60 px-1.5 py-0.5 text-[11px] text-white"
+              style={{
+                left: selection.x,
+                top: Math.max(0, selection.y - 22),
+                fontVariantNumeric: 'tabular-nums',
+              }}
+            >
+              {selectionLabel(selection, scaleX, scaleY)}
+            </div>
+          ) : null}
+        </>
+      ) : null}
+
+      <canvas ref={canvasRef} className="pointer-events-none absolute inset-0" style={{ width: viewport.width, height: viewport.height }} />
+
+      {selection && !locked
+        ? HANDLES.map((handle) => (
+            <div
+              key={handle.id}
+              className="absolute z-10 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-sm border border-black/50 bg-white"
+              style={{
+                left: selection.x + selection.width * handle.x,
+                top: selection.y + selection.height * handle.y,
+                cursor: handle.cursor,
+              }}
+              onPointerDown={(event) => startResize(event, handle.id)}
+            />
+          ))
+        : null}
+
+      {textDraft ? (
+        <textarea
+          autoFocus
+          value={textDraft.value}
+          onChange={(event) => setTextDraft({ ...textDraft, value: event.target.value })}
+          onPointerDown={(event) => event.stopPropagation()}
+          onKeyDown={(event) => {
+            event.stopPropagation();
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              setTextDraft(null);
+            } else if (event.key === 'Enter' && !event.shiftKey) {
+              event.preventDefault();
+              commitText();
+            }
+          }}
+          className="absolute z-30 min-h-[28px] w-[220px] resize-none rounded border border-white/60 bg-black/70 p-1 text-sm text-white outline-none"
+          style={{ left: textDraft.x, top: textDraft.y }}
+          placeholder="输入文字，Enter 完成"
+        />
+      ) : null}
+
+      {selection && toolbar ? (
+        <div
+          className="absolute z-20 flex w-[620px] flex-col rounded-md border border-[var(--border)] bg-[var(--surface)]/95 text-[var(--text)] shadow-lg backdrop-blur"
+          style={{ left: toolbar.x, top: toolbar.y }}
+          onPointerDown={(event) => event.stopPropagation()}
+          onPointerUp={(event) => event.stopPropagation()}
+        >
+          <div className="flex items-center gap-1 px-2 pt-1">
+            {TOOLS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                title={item.title}
+                onClick={() => setTool(item.id)}
+                className={
+                  tool === item.id
+                    ? 'flex h-7 w-7 items-center justify-center rounded-sm bg-[var(--accent)] text-sm text-white'
+                    : 'flex h-7 w-7 items-center justify-center rounded-sm text-sm hover:bg-[var(--surface-active)]'
+                }
+              >
+                {item.label}
+              </button>
+            ))}
+            <span className="mx-1 h-5 w-px bg-[var(--border)]" />
+            <button type="button" title="撤销 (Ctrl+Z)" onClick={undo} className="flex h-7 w-7 items-center justify-center rounded-sm text-sm hover:bg-[var(--surface-active)]">
+              ↶
+            </button>
+            <button type="button" title="重做 (Ctrl+Shift+Z)" onClick={redo} className="flex h-7 w-7 items-center justify-center rounded-sm text-sm hover:bg-[var(--surface-active)]">
+              ↷
+            </button>
+            <span className="mx-1 h-5 w-px bg-[var(--border)]" />
+            <button
+              type="button"
+              onClick={() => void copy()}
+              disabled={busy}
+              className="ml-auto rounded-sm bg-[var(--accent)] px-3 py-1 text-xs text-white disabled:opacity-50"
+            >
+              复制
+            </button>
+            <button type="button" onClick={cancel} className="rounded-sm px-3 py-1 text-xs hover:bg-[var(--surface-active)]">
+              取消
+            </button>
+          </div>
+          <div className="flex items-center gap-2 px-2 pb-1 pt-1">
+            <div className="flex items-center gap-1">
+              {COLORS.map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  title={item}
+                  onClick={() => setColor(item)}
+                  className={
+                    color === item
+                      ? 'h-4 w-4 rounded-full border-2 border-[var(--accent)]'
+                      : 'h-4 w-4 rounded-full border border-black/20'
+                  }
+                  style={{ backgroundColor: item }}
+                />
+              ))}
+            </div>
+            <span className="mx-1 h-4 w-px bg-[var(--border)]" />
+            <div className="flex items-center gap-1">
+              {WIDTHS.map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  title={`${item}px`}
+                  onClick={() => setStroke(item)}
+                  className={
+                    stroke === item
+                      ? 'flex h-5 w-6 items-center justify-center rounded-sm bg-[var(--accent)]'
+                      : 'flex h-5 w-6 items-center justify-center rounded-sm hover:bg-[var(--surface-active)]'
+                  }
+                >
+                  <span
+                    className="block w-4 rounded-full"
+                    style={{ height: item, backgroundColor: stroke === item ? '#fff' : 'currentColor' }}
+                  />
+                </button>
+              ))}
+            </div>
+            <span className="ml-auto text-[11px] text-[var(--text-muted)]">
+              Enter 复制 · Esc 取消 · 右键取消
+            </span>
+          </div>
+        </div>
+      ) : null}
+
+      {!selection ? (
+        <div className="pointer-events-none absolute left-1/2 top-6 -translate-x-1/2 rounded bg-black/60 px-3 py-1 text-xs text-white">
+          拖拽选择区域 · Esc 取消
+        </div>
+      ) : null}
+
+      {error ? (
+        <div className="absolute left-1/2 top-1/2 z-40 -translate-x-1/2 -translate-y-1/2 rounded-md bg-[var(--surface)] px-4 py-3 text-sm text-[var(--danger)] shadow-lg">
+          {error}
+          <button type="button" onClick={cancel} className="ml-3 text-xs text-[var(--text-muted)] underline">
+            关闭
+          </button>
+        </div>
+      ) : null}
+
+      {toast ? (
+        <div className="absolute bottom-6 left-1/2 z-40 -translate-x-1/2 rounded bg-black/75 px-3 py-1.5 text-xs text-white">
+          {toast}
+        </div>
+      ) : null}
+    </div>
+  );
+}

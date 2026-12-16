@@ -15,6 +15,8 @@
   --accent: #264653;
   --warn: #BC6C25;
   --danger: #9B2226;
+  /* 浮层窗口带透明留白，阴影在此绘制，不被窗口边缘裁切 */
+  --overlay-shadow: 0 12px 28px rgba(44, 44, 46, 0.14), 0 2px 8px rgba(44, 44, 46, 0.06);
   color-scheme: light dark;
 }
 
@@ -31,6 +33,7 @@
     --accent: #8ECAE6;
     --warn: #E9C46A;
     --danger: #E76F51;
+    --overlay-shadow: 0 12px 28px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
   }
 }
 
@@ -47,6 +50,7 @@
   --accent: #264653;
   --warn: #BC6C25;
   --danger: #9B2226;
+  --overlay-shadow: 0 12px 28px rgba(44, 44, 46, 0.14), 0 2px 8px rgba(44, 44, 46, 0.06);
   color-scheme: light;
 }
 
@@ -62,6 +66,7 @@
   --accent: #8ECAE6;
   --warn: #E9C46A;
   --danger: #E76F51;
+  --overlay-shadow: 0 12px 28px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
   color-scheme: dark;
 }
 
@@ -99,16 +104,21 @@ code,
   outline-offset: 2px;
 }
 
+/*
+ * 浮层窗口比面板四周各大 OVERLAY_SHADOW_PADDING（src-tauri/src/services/window.rs，28px），
+ * 透明留白用于绘制面板阴影，避免被窗口边缘裁切。改这里必须同步改那个常量。
+ */
 .qw-root {
   display: flex;
   height: 100%;
   width: 100%;
   align-items: stretch;
   justify-content: center;
+  padding: 28px;
   overflow: hidden;
 }
 
-/* 面板（侘寂风：细边框 + 微圆角 + 弱阴影） */
+/* 面板（侘寂风：细边框 + 微圆角 + 悬浮阴影） */
 .qw-panel {
   display: flex;
   height: 100%;
@@ -116,10 +126,54 @@ code,
   max-width: var(--qw-panel-max-width, 640px);
   flex-direction: column;
   overflow: hidden;
-  border-radius: 4px;
+  border-radius: 8px;
   background: var(--bg);
   border: 1px solid var(--border);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+  box-shadow: var(--overlay-shadow, 0 12px 28px rgba(0, 0, 0, 0.16));
+  animation: qw-overlay-in 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+/*
+ * 入场：面板挂载（收到 overlay://shown）时淡入 + 轻微缩放，缓出、无回弹。
+ * 退场：App 收到 overlay://hidden 后给 .qw-root 加 --closing，后端延时
+ * OVERLAY_HIDE_ANIMATION_MS（90ms）再隐藏窗口，时长必须与之一致。
+ */
+@keyframes qw-overlay-in {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes qw-overlay-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+}
+
+.qw-root--closing .qw-panel {
+  animation: qw-overlay-out 90ms ease-in forwards;
+  pointer-events: none;
+}
+
+/* 系统开启「减少动态效果」时不做位移/缩放：直接显示，关闭时立即消失 */
+@media (prefers-reduced-motion: reduce) {
+  .qw-panel {
+    animation: none;
+  }
+  .qw-root--closing .qw-panel {
+    opacity: 0;
+    animation: none;
+  }
 }
 
 /* 搜索区 48px */

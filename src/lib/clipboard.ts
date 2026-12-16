@@ -76,6 +76,8 @@ export interface Settings {
   pause_recording: boolean;
   restore_clipboard_after_paste: boolean;
   convert_hotkey: string;
+  /** 截图热键 */
+  screenshot_hotkey: string;
   convert_time_enabled: boolean;
   convert_md5_enabled: boolean;
   convert_json_enabled: boolean;

@@ -603,6 +603,10 @@ function HotkeysTab({
     await onUpdate('convert_hotkey', value);
   };
 
+  const handleScreenshotSave = async (value: string) => {
+    await onUpdate('screenshot_hotkey', value);
+  };
+
   return (
     <div className="max-w-[560px]">
       <h2
@@ -660,6 +664,23 @@ function HotkeysTab({
             value={settings.convert_hotkey}
             action="convert"
             onSave={handleConvertSave}
+            placeholder="点击录制"
+          />
+        </div>
+
+        {/* 截图热键 */}
+        <div className="flex items-start justify-between gap-6">
+          <div className="flex-1">
+            <div className="text-sm font-medium text-[var(--text)]">截图</div>
+            <div className="mt-1 text-xs text-[var(--text-muted)]">
+              截取屏幕区域并标注
+            </div>
+            <HotkeyAvailability accelerator={settings.screenshot_hotkey} />
+          </div>
+          <HotkeyRecorder
+            value={settings.screenshot_hotkey}
+            action="screenshot"
+            onSave={handleScreenshotSave}
             placeholder="点击录制"
           />
         </div>

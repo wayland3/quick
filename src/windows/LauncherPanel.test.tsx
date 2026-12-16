@@ -209,6 +209,29 @@ describe('启动器面板', () => {
     );
   });
 
+  it('首次挂载立即查询，不等待输入防抖', async () => {
+    render(<LauncherPanel />);
+    expect(ipc.launcherQuery).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByText('Google Chrome')).toBeTruthy());
+  });
+
+  it('用户已输入时迟到的划词预填不覆盖输入', async () => {
+    const onPrefillConsumed = vi.fn();
+    const { rerender } = render(
+      <LauncherPanel prefill="" onPrefillConsumed={onPrefillConsumed} />,
+    );
+    await waitFor(() => expect(ipc.launcherQuery).toHaveBeenCalled());
+
+    const input = screen.getByLabelText('搜索应用') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'typed' } });
+    rerender(
+      <LauncherPanel prefill="late selection" onPrefillConsumed={onPrefillConsumed} />,
+    );
+
+    expect(input.value).toBe('typed');
+    expect(onPrefillConsumed).toHaveBeenCalledTimes(1);
+  });
+
   it('执行中重复按 Enter 只触发一次打开', async () => {
     let resolveLaunch: () => void = () => undefined;
     vi.mocked(ipc.launcherExecute).mockReturnValue(

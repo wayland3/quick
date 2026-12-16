@@ -29,6 +29,7 @@
 `apply_side_effects` 只对发生变化的键动作：
 
 - 热键：`rebind` 新键成功才注销旧键；失败记入返回的 `failed`，由事件告知前端，不阻断保存。
+- 截图热键与启动器 / 剪贴板 / 转换走同一条链路；`Settings.screenshot_hotkey` 缺省为 `Alt+A`，旧 JSON 自动补默认。
 - 开机自启：调用插件，失败只记日志——设置本身仍然保存成功。
 - 粘贴后还原：同步到进程内 `PasteOptions`。
 

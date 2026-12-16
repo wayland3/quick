@@ -41,7 +41,7 @@ pub struct ConvertItem {
 - `convert_query(input) -> ConvertQueryResult`
 - `convert_copy(value) -> ()`
 
-划词预填：从隐藏状态按热键时，后台读取选区，发送 `convert://prefill` 事件。
+划词预填：从隐藏状态按热键时读取选区（Linux 显示后异步、Windows 显示前 80ms 预算），读到后发送 `convert://prefill` 事件；过期结果丢弃，不覆盖用户输入。`convert_query` 的设置读内存 `SettingsCache`，不再每次打开数据库。
 
 ## 4. 划词读取
 
@@ -129,7 +129,7 @@ pub fn convert(input: &str, settings: &Settings) -> ConvertQueryResult
 
 ### 6.2 ConvertPanel
 
-- 80ms debounce 查询
+- 首次挂载与划词预填立即查询；只有用户输入变化走 80ms debounce
 - 方向键导航、Enter 复制并关闭、Ctrl+Enter 仅复制
 - 点击复制但不关闭
 

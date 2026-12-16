@@ -7,6 +7,7 @@ use crate::error::AppError;
 use crate::models::Settings;
 use crate::services::hotkey::{HotkeyAction, HotkeyManager};
 use crate::services::paste::PasteOptions;
+use crate::services::settings_cache::SettingsCache;
 use crate::services::storage::{ClipboardStorage, DbPath};
 use std::path::PathBuf;
 use tauri::{Emitter, Manager};
@@ -41,10 +42,10 @@ struct SideEffectReport {
 #[tauri::command]
 pub async fn settings_get(app: tauri::AppHandle) -> Result<Settings, AppError> {
     let path = db_path(&app)?;
+    let cache = app.state::<SettingsCache>().inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<Settings, AppError> {
-        let storage = ClipboardStorage::open_readonly_at(&path)?;
-        Ok(storage.load_settings())
+        Ok(cache.get_or_load(&path))
     })
     .await
     .map_err(|e| AppError::Internal(format!("settings_get failed: {}", e)))?
@@ -84,6 +85,8 @@ pub async fn settings_update(
             return Ok(current);
         }
 
+        // 写库成功后同步内存缓存，热键路径下一次查询立即生效
+        app.state::<SettingsCache>().set(merged.clone());
         let report = apply_side_effects(&app, &current, &merged, &changed)?;
 
         app.emit(
@@ -133,23 +136,35 @@ fn apply_side_effects(
     };
 
     // 热键：逐个改绑（新键注册成功才注销旧键）
-    if changed.contains(&"launcher_hotkey".to_string())
-        && previous.launcher_hotkey != next.launcher_hotkey
-        && !rebind_one(app, HotkeyAction::Launcher, &next.launcher_hotkey)?
-    {
-        report.failed_hotkeys.push(next.launcher_hotkey.clone());
-    }
-    if changed.contains(&"clipboard_hotkey".to_string())
-        && previous.clipboard_hotkey != next.clipboard_hotkey
-        && !rebind_one(app, HotkeyAction::Clipboard, &next.clipboard_hotkey)?
-    {
-        report.failed_hotkeys.push(next.clipboard_hotkey.clone());
-    }
-    if changed.contains(&"convert_hotkey".to_string())
-        && previous.convert_hotkey != next.convert_hotkey
-        && !rebind_one(app, HotkeyAction::Convert, &next.convert_hotkey)?
-    {
-        report.failed_hotkeys.push(next.convert_hotkey.clone());
+    for (action, before, after) in [
+        (
+            HotkeyAction::Launcher,
+            previous.launcher_hotkey.as_str(),
+            next.launcher_hotkey.as_str(),
+        ),
+        (
+            HotkeyAction::Clipboard,
+            previous.clipboard_hotkey.as_str(),
+            next.clipboard_hotkey.as_str(),
+        ),
+        (
+            HotkeyAction::Convert,
+            previous.convert_hotkey.as_str(),
+            next.convert_hotkey.as_str(),
+        ),
+        (
+            HotkeyAction::Screenshot,
+            previous.screenshot_hotkey.as_str(),
+            next.screenshot_hotkey.as_str(),
+        ),
+    ] {
+        let key = action.settings_key();
+        if changed.iter().any(|item| item == key)
+            && before != after
+            && !rebind_one(app, action, after)?
+        {
+            report.failed_hotkeys.push(after.to_string());
+        }
     }
 
     // 开机自启：失败不阻断保存，但要把失败告诉前端（R-012）

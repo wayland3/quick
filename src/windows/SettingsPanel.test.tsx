@@ -31,6 +31,7 @@ const settings: Settings = {
   pause_recording: false,
   restore_clipboard_after_paste: false,
   convert_hotkey: 'Alt+Q',
+  screenshot_hotkey: 'Alt+A',
   convert_time_enabled: true,
   convert_md5_enabled: true,
   convert_json_enabled: true,
@@ -120,7 +121,7 @@ describe('设置窗口热键页', () => {
     await openHotkeyTab();
 
     await waitFor(() => {
-      expect(screen.getAllByText('当前可用').length).toBe(3);
+      expect(screen.getAllByText('当前可用').length).toBe(4);
     });
   });
 
@@ -147,8 +148,8 @@ describe('设置窗口热键页', () => {
     await openHotkeyTab();
 
     await waitFor(() => {
-      // 三个热键都探测失败，因此有三条相同提示
-      expect(screen.getAllByText('无法检测热键占用：无法连接 X11').length).toBe(3);
+      // 四个热键都探测失败，因此有四条相同提示
+      expect(screen.getAllByText('无法检测热键占用：无法连接 X11').length).toBe(4);
     });
   });
 
@@ -156,7 +157,7 @@ describe('设置窗口热键页', () => {
     await openHotkeyTab();
 
     await waitFor(() => {
-      expect(ipc.hotkeyProbe).toHaveBeenCalledTimes(3);
+      expect(ipc.hotkeyProbe).toHaveBeenCalledTimes(4);
     });
 
     const buttons = screen.getAllByText('重新检测');
@@ -165,7 +166,7 @@ describe('设置窗口热键页', () => {
     });
 
     await waitFor(() => {
-      expect(ipc.hotkeyProbe).toHaveBeenCalledTimes(4);
+      expect(ipc.hotkeyProbe).toHaveBeenCalledTimes(5);
     });
   });
 });

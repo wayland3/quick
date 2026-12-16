@@ -33,16 +33,22 @@ export const ConvertPanel = forwardRef<ConvertPanelRef, ConvertPanelProps>(
     const copyingRef = useRef(false);
     const detailGenerationRef = useRef(0);
     const detailTaskRef = useRef<Promise<void>>(Promise.resolve());
+    const initialLoadRef = useRef(true);
+    const skipDebounceRef = useRef(false);
+    const userEditedRef = useRef(false);
 
     // 打开面板即聚焦输入框
     useEffect(() => {
       inputRef.current?.focus();
     }, []);
 
-    // 处理预填文本
+    // 处理预填文本：用户尚未输入时立即查询，不覆盖已输入内容
     useEffect(() => {
       if (prefill) {
-        setQuery(prefill);
+        if (!userEditedRef.current) {
+          skipDebounceRef.current = true;
+          setQuery(prefill);
+        }
         onPrefillConsumed?.();
       }
     }, [prefill, onPrefillConsumed]);
@@ -50,6 +56,7 @@ export const ConvertPanel = forwardRef<ConvertPanelRef, ConvertPanelProps>(
     // 暴露 prefill 方法
     useImperativeHandle(ref, () => ({
       prefill: (text: string) => {
+        skipDebounceRef.current = true;
         setQuery(text);
       },
     }));
@@ -73,10 +80,10 @@ export const ConvertPanel = forwardRef<ConvertPanelRef, ConvertPanelProps>(
         .catch(() => undefined);
     }, [selected, items]);
 
-    // 输入变化时查询转换结果
+    // 首次打开/预填立即查询；只有用户输入才走 80ms 防抖
     useEffect(() => {
       const generation = ++genRef.current;
-      const timer = window.setTimeout(() => {
+      const run = () => {
         setLoading(true);
         ipc
           .convertQuery(query)
@@ -95,8 +102,16 @@ export const ConvertPanel = forwardRef<ConvertPanelRef, ConvertPanelProps>(
           .finally(() => {
             if (generation === genRef.current) setLoading(false);
           });
-      }, DEBOUNCE_MS);
+      };
 
+      if (initialLoadRef.current || skipDebounceRef.current) {
+        initialLoadRef.current = false;
+        skipDebounceRef.current = false;
+        run();
+        return;
+      }
+
+      const timer = window.setTimeout(run, DEBOUNCE_MS);
       return () => window.clearTimeout(timer);
     }, [query]);
 
@@ -169,7 +184,10 @@ export const ConvertPanel = forwardRef<ConvertPanelRef, ConvertPanelProps>(
             className="qw-search-input"
             value={query}
             placeholder="输入文本进行转换…"
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => {
+              userEditedRef.current = true;
+              setQuery(event.target.value);
+            }}
             aria-label="转换输入"
           />
           <span className="qw-count">{loading ? '转换中…' : `${items.length} 条`}</span>

@@ -4,15 +4,15 @@
 
 ```
 ┌──────────────────────────── WebView (React 19 + TS) ────────────────────────────┐
-│  Launcher  │  Clipboard  │  Settings                                            │
+│  Launcher  │  Clipboard  │  Settings  │  Screenshot                         │
 │                  lib/ipc.ts（唯一 invoke 入口）                                  │
 └───────────────────────────────────┬──────────────────────────────────────────────┘
                                     │ Tauri IPC (command / event)
 ┌───────────────────────────────────┴──────────────────────────────────────────────┐
 │ Tauri App (Rust)                                                                  │
 │  commands/    参数校验、编排、返回 models                                         │
-│  services/    storage · search · ranking · hotkey · config · tray · index         │
-│  platform/    input · clipboard · focus · apps（唯一 unsafe / Win32 出口）        │
+│  services/    storage · ranking · hotkey · cache(settings/launcher) · tray · index │
+│  platform/    input · clipboard · focus · apps · screenshot（唯一 unsafe / Win32 出口） │
 └──────────────┬───────────────────┬────────────────────┬──────────────────────────┘
                │                   │                    │
         SQLite (WAL)          blobs/ 文件            Win32 (windows crate)
@@ -34,7 +34,7 @@
 
 ## 3. 窗口与模式
 
-只有一个浮层窗口（`overlay`）+ 一个设置窗口（`settings`）。
+一个浮层窗口（`overlay`）+ 一个设置窗口（`settings`）+ 按需创建的 JSON 详情窗口（`json-detail`）与截图窗口（`screenshot`）。
 
 浮层通过 `mode` 状态切换内容：
 
@@ -42,8 +42,11 @@
 |---|---|---|
 | `launcher` | 启动器 | `Alt+Space` |
 | `clipboard` | 剪贴板历史 | `Alt+V` |
+| `convert` | 快速转换 | `Alt+Q` |
 
-窗口属性：`decorations=false`、`transparent=true`、`alwaysOnTop=true`、`skipTaskbar=true`、`visible=false`、`resizable=false`。
+浮层窗口属性：`decorations=false`、`transparent=true`、`alwaysOnTop=true`、`skipTaskbar=true`、`visible=false`、`resizable=false`。
+
+截图窗口独立于浮层状态机：全屏覆盖鼠标所在显示器（X11 覆盖整个 X screen），背景是冻结画面，不参与浮层的 mode 切换与失焦隐藏。详见 `docs/design/features/screenshot.md`。
 
 ## 4. 错误模型
 
@@ -62,3 +65,4 @@
 | 剪贴板 | `docs/design/features/clipboard.md` |
 | 设置 | `docs/design/features/settings.md` |
 | 快速转换 | `docs/design/features/convert.md` |
+| 截图 | `docs/design/features/screenshot.md` |

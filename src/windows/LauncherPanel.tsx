@@ -153,16 +153,22 @@ export function LauncherPanel({ prefill, onPrefillConsumed }: LauncherPanelProps
   const genRef = useRef(0);
   const selectedRef = useRef(0);
   const launchingRef = useRef(false);
+  const initialLoadRef = useRef(true);
+  const skipDebounceRef = useRef(false);
+  const userEditedRef = useRef(false);
 
   // 打开面板即聚焦输入框
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
 
-  // 划词预填：替换当前查询词并触发查询
+  // 划词预填：用户尚未输入时替换查询词并立即查询（不覆盖已输入内容）
   useEffect(() => {
     if (prefill) {
-      setQuery(prefill);
+      if (!userEditedRef.current) {
+        skipDebounceRef.current = true;
+        setQuery(prefill);
+      }
       onPrefillConsumed?.();
     }
   }, [prefill, onPrefillConsumed]);
@@ -177,7 +183,7 @@ export function LauncherPanel({ prefill, onPrefillConsumed }: LauncherPanelProps
 
   useEffect(() => {
     const generation = ++genRef.current;
-    const timer = window.setTimeout(() => {
+    const run = () => {
       setLoading(true);
       ipc
         .launcherQuery(query, 12)
@@ -196,8 +202,17 @@ export function LauncherPanel({ prefill, onPrefillConsumed }: LauncherPanelProps
         .finally(() => {
           if (generation === genRef.current) setLoading(false);
         });
-    }, DEBOUNCE_MS);
+    };
 
+    // 首次打开/划词预填立即查询；只有用户输入才走 80ms 防抖
+    if (initialLoadRef.current || skipDebounceRef.current) {
+      initialLoadRef.current = false;
+      skipDebounceRef.current = false;
+      run();
+      return;
+    }
+
+    const timer = window.setTimeout(run, DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
   }, [query]);
 
@@ -251,7 +266,10 @@ export function LauncherPanel({ prefill, onPrefillConsumed }: LauncherPanelProps
           className="qw-search-input"
           value={query}
           placeholder="搜索应用…"
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => {
+            userEditedRef.current = true;
+            setQuery(event.target.value);
+          }}
           aria-label="搜索应用"
         />
         <span className="qw-count">{loading ? '搜索中…' : `${items.length} 条`}</span>

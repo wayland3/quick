@@ -75,6 +75,30 @@ impl WorkArea {
     }
 }
 
+/// 显示器的完整矩形（物理像素，含任务栏 / 面板）
+///
+/// 与 `MonitorInfo` 的工作区不同：截图要覆盖整个显示器，不能扣掉任务栏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 光标所在显示器的完整矩形
+pub fn cursor_monitor_rect() -> Result<MonitorRect, AppError> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::cursor_monitor_rect_windows()
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::cursor_monitor_rect_linux()
+    }
+}
+
 /// 捕获当前前台窗口信息
 pub fn capture_foreground() -> Option<ForegroundWindow> {
     #[cfg(target_os = "windows")]
@@ -477,6 +501,31 @@ mod windows_impl {
         Some(hwnd != overlay_hwnd && detail_hwnd != Some(hwnd))
     }
 
+    pub fn cursor_monitor_rect_windows() -> Result<MonitorRect, AppError> {
+        let mut pos = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+        // SAFETY: POINT is initialized; failure is reported and handled by the caller.
+        unsafe { GetCursorPos(&mut pos) }?;
+
+        let monitor = unsafe { MonitorFromPoint(pos, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: cbSize is set and info points to a valid stack value.
+        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            return Err(AppError::Internal(
+                "GetMonitorInfoW failed for cursor monitor".into(),
+            ));
+        }
+
+        Ok(MonitorRect {
+            x: info.rcMonitor.left,
+            y: info.rcMonitor.top,
+            width: (info.rcMonitor.right - info.rcMonitor.left).max(0) as u32,
+            height: (info.rcMonitor.bottom - info.rcMonitor.top).max(0) as u32,
+        })
+    }
+
     pub fn monitor_at_windows(x: i32, y: i32) -> Result<MonitorInfo, AppError> {
         let pos = windows::Win32::Foundation::POINT { x, y };
         // SAFETY: POINT is initialized; MONITOR_DEFAULTTONEAREST also handles
@@ -809,6 +858,55 @@ mod linux_impl {
             work_height,
             dpi,
             scale_factor,
+        })
+    }
+
+    /// 光标所在显示器的完整矩形（RandR；不可用时回退整个 X screen）
+    pub fn cursor_monitor_rect_linux() -> Result<super::MonitorRect, AppError> {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::randr::ConnectionExt as _;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+
+        let (conn, screen_num) = x11rb::connect(None)
+            .map_err(|e| AppError::Internal(format!("X11 connect failed: {}", e)))?;
+        let screen = conn
+            .setup()
+            .roots
+            .get(screen_num)
+            .ok_or_else(|| AppError::Internal("X11 screen unavailable".into()))?;
+        let root = screen.root;
+
+        let pointer = conn
+            .query_pointer(root)
+            .map_err(|e| AppError::Internal(format!("query_pointer failed: {}", e)))?
+            .reply()
+            .map_err(|e| AppError::Internal(format!("query_pointer reply failed: {}", e)))?;
+        let (px, py) = (i32::from(pointer.root_x), i32::from(pointer.root_y));
+
+        if let Ok(cookie) = conn.randr_get_monitors(root, true) {
+            if let Ok(reply) = cookie.reply() {
+                for monitor in &reply.monitors {
+                    let x = i32::from(monitor.x);
+                    let y = i32::from(monitor.y);
+                    let width = i32::from(monitor.width);
+                    let height = i32::from(monitor.height);
+                    if px >= x && px < x + width && py >= y && py < y + height {
+                        return Ok(super::MonitorRect {
+                            x,
+                            y,
+                            width: width.max(0) as u32,
+                            height: height.max(0) as u32,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(super::MonitorRect {
+            x: 0,
+            y: 0,
+            width: screen.width_in_pixels as u32,
+            height: screen.height_in_pixels as u32,
         })
     }
 

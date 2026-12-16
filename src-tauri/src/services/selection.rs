@@ -10,7 +10,7 @@
 use crate::platform::selection;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
 /// 选区最大保留字符数
@@ -18,6 +18,46 @@ use tauri::AppHandle;
 /// 转换输入上限为 1MB 字节，但划词通常是小段文本；10 万字符已远超正常使用，
 /// 同时能防止误选整篇文档导致 IPC / 前端渲染压力。
 pub const MAX_SELECTION_CHARS: usize = 100_000;
+
+/// 热键显示前预读选区的总预算（Windows）
+///
+/// 预算用尽仍未读到就放弃预填并立即显示浮层；不能为了划词预填让热键响应
+/// 超过 200ms 的发布验收线。
+pub(crate) const HOTKEY_PREFILL_BUDGET: Duration = Duration::from_millis(80);
+
+/// 浮层已显示后异步读取选区的超时（Linux）
+pub(crate) const ASYNC_PREFILL_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 选区预读预算：所有阶段共享同一截止时间
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PrefillBudget {
+    started: Instant,
+    deadline: Instant,
+}
+
+impl PrefillBudget {
+    pub(crate) fn after(duration: Duration) -> Self {
+        Self::starting_at(Instant::now(), duration)
+    }
+
+    fn starting_at(now: Instant, duration: Duration) -> Self {
+        Self {
+            started: now,
+            deadline: now + duration,
+        }
+    }
+
+    /// 剩余预算；耗尽返回 None
+    pub(crate) fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.deadline
+            .checked_duration_since(now)
+            .filter(|duration| !duration.is_zero())
+    }
+
+    fn elapsed_ms(&self) -> u128 {
+        self.started.elapsed().as_millis()
+    }
+}
 
 /// 同一任务的各阶段共同持有，最后一方完成后释放。
 pub(crate) struct SelectionPermit(Arc<AtomicBool>);
@@ -71,28 +111,68 @@ impl SelectionSource {
     }
 }
 
-/// 在浮层显示前读取触发热键时的选区并做统一清洗。
-pub(crate) fn capture_selected_text(app: &AppHandle, source: SelectionSource) -> Option<String> {
-    let started = Instant::now();
-
-    // Windows：UIA 优先，失败后按条件走 Ctrl+C 回退；其他平台纯平台读取
+/// 读取触发热键时的选区并做统一清洗；所有读取阶段共享同一时间预算。
+///
+/// 预算耗尽时立即返回 None，调用方可直接显示浮层，迟到的后台线程由平台层
+/// 自行收尾（如 Ctrl+C 回退的 `abandoned` 标记会阻止按键落到浮层上）。
+pub(crate) fn capture_selected_text(
+    app: &AppHandle,
+    source: SelectionSource,
+    budget: PrefillBudget,
+) -> Option<String> {
+    // Windows：UIA 优先，失败后按条件在剩余预算内走 Ctrl+C 回退；其他平台纯平台读取
     #[cfg(target_os = "windows")]
     let raw = {
+        if budget.remaining(Instant::now()).is_none() {
+            log::info!("[selection] prefill budget exhausted before read");
+            return None;
+        }
         if !source.is_current() {
             log::info!("[selection] original focus changed before reading");
             return None;
         }
-        let text = selection::read_selected_text();
+        let uia_timeout = match budget.remaining(Instant::now()) {
+            Some(remaining) => remaining,
+            None => {
+                log::info!("[selection] prefill budget exhausted before UIA read");
+                return None;
+            }
+        };
+        let text = selection::read_selected_text(uia_timeout);
+        if budget.remaining(Instant::now()).is_none() {
+            log::info!("[selection] prefill budget exhausted during UIA read");
+            return None;
+        }
         if !source.is_current() {
             log::info!("[selection] original focus changed during UIA read");
             return None;
         }
-        text.or_else(|| fallback_read(app, source.foreground?, source.target))
+        match text {
+            Some(text) => Some(text),
+            None => {
+                let remaining = match budget.remaining(Instant::now()) {
+                    Some(remaining) => remaining,
+                    None => {
+                        log::info!("[selection] prefill budget exhausted before copy fallback");
+                        return None;
+                    }
+                };
+                let foreground = source.foreground?;
+                fallback_read(app, foreground, source.target, remaining)
+            }
+        }
     };
     #[cfg(not(target_os = "windows"))]
     let raw = {
-        let _ = (app, source);
-        selection::read_selected_text()
+        let _ = app;
+        let _ = source;
+        match budget.remaining(Instant::now()) {
+            Some(remaining) => selection::read_selected_text(remaining),
+            None => {
+                log::info!("[selection] prefill budget exhausted before read");
+                return None;
+            }
+        }
     };
 
     let text = normalize_selected_text(raw.as_deref());
@@ -100,11 +180,11 @@ pub(crate) fn capture_selected_text(app: &AppHandle, source: SelectionSource) ->
         Some(value) => log::info!(
             "[selection] captured {} chars in {}ms",
             value.chars().count(),
-            started.elapsed().as_millis()
+            budget.elapsed_ms()
         ),
         None => log::info!(
             "[selection] no usable selection in {}ms",
-            started.elapsed().as_millis()
+            budget.elapsed_ms()
         ),
     }
     text
@@ -173,6 +253,7 @@ mod fallback {
         app: &AppHandle,
         foreground: ForegroundWindow,
         target: Option<FocusedCopyTarget>,
+        budget: Duration,
     ) -> Option<String> {
         // 1. 设置开关；读取失败按关闭处理——不确定时不产生副作用
         if !enabled(app) {
@@ -210,7 +291,8 @@ mod fallback {
             execute_inner(&app, &suppression, foreground, target, abandon_flag, permit)
         });
 
-        match join_with_timeout(handle, FALLBACK_JOIN_TIMEOUT) {
+        let join_timeout = FALLBACK_JOIN_TIMEOUT.min(budget);
+        match join_with_timeout(handle, join_timeout) {
             Ok(result) => result,
             Err(()) => {
                 // 用户可见路径放弃等待；后台线程会继续收尾（还原 + 封印）。
@@ -511,7 +593,7 @@ mod fallback {
         }
     }
 
-    /// 读取设置开关（仅回退路径读一次 DB，热键高频路径不读）
+    /// 读取设置开关：优先走内存缓存，缓存未命中才回源数据库
     fn enabled(app: &AppHandle) -> bool {
         let Some(path) = app
             .try_state::<DbPath>()
@@ -520,6 +602,10 @@ mod fallback {
             log::warn!("[selection] db path unavailable, fallback disabled");
             return false;
         };
+
+        if let Some(cache) = app.try_state::<crate::services::settings_cache::SettingsCache>() {
+            return cache.get_or_load(&path).selection_copy_fallback;
+        }
 
         match ClipboardStorage::open_readonly_at(&path) {
             Ok(storage) => storage.load_settings().selection_copy_fallback,
@@ -569,6 +655,31 @@ fn is_terminal_process(process_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 预读预算按截止时间递减且耗尽后不再等待() {
+        let now = Instant::now();
+        let budget = PrefillBudget::starting_at(now, Duration::from_millis(80));
+
+        assert_eq!(
+            budget.remaining(now + Duration::from_millis(30)),
+            Some(Duration::from_millis(50))
+        );
+        assert!(
+            budget.remaining(now + Duration::from_millis(80)).is_none(),
+            "到达截止时间即耗尽"
+        );
+        assert!(budget.remaining(now + Duration::from_millis(120)).is_none());
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 零预算立即视为耗尽() {
+        let now = Instant::now();
+        let budget = PrefillBudget::starting_at(now, Duration::ZERO);
+        assert!(budget.remaining(now).is_none());
+    }
 
     #[test]
     #[allow(non_snake_case)]

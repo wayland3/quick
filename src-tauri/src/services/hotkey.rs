@@ -2,13 +2,18 @@
 // 统一入口，业务侧只订阅动作事件
 
 use crate::error::AppError;
-use crate::services::selection::{SelectionPermit, SelectionSource};
+#[cfg(target_os = "linux")]
+use crate::services::selection::ASYNC_PREFILL_TIMEOUT;
+#[cfg(not(target_os = "linux"))]
+use crate::services::selection::HOTKEY_PREFILL_BUDGET;
+use crate::services::selection::{PrefillBudget, SelectionPermit, SelectionSource};
 use crate::services::window::{OverlayManager, OverlayMode, OverlayState};
 use global_hotkey::GlobalHotKeyManager;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
@@ -17,16 +22,72 @@ pub enum HotkeyAction {
     Launcher,
     Clipboard,
     Convert,
+    Screenshot,
 }
 
 impl HotkeyAction {
+    /// 全部动作（设置校验、启动注册按此顺序）
+    pub const ALL: [HotkeyAction; 4] = [
+        HotkeyAction::Launcher,
+        HotkeyAction::Clipboard,
+        HotkeyAction::Convert,
+        HotkeyAction::Screenshot,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             HotkeyAction::Launcher => "launcher",
             HotkeyAction::Clipboard => "clipboard",
             HotkeyAction::Convert => "convert",
+            HotkeyAction::Screenshot => "screenshot",
         }
     }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "launcher" => Some(HotkeyAction::Launcher),
+            "clipboard" => Some(HotkeyAction::Clipboard),
+            "convert" => Some(HotkeyAction::Convert),
+            "screenshot" => Some(HotkeyAction::Screenshot),
+            _ => None,
+        }
+    }
+
+    /// 对应的 Settings 字段名
+    pub fn settings_key(self) -> &'static str {
+        match self {
+            HotkeyAction::Launcher => "launcher_hotkey",
+            HotkeyAction::Clipboard => "clipboard_hotkey",
+            HotkeyAction::Convert => "convert_hotkey",
+            HotkeyAction::Screenshot => "screenshot_hotkey",
+        }
+    }
+
+    /// 默认组合键（启动注册失败时回退）
+    pub fn default_accelerator(self) -> &'static str {
+        match self {
+            HotkeyAction::Launcher => "Alt+Space",
+            HotkeyAction::Clipboard => "Alt+V",
+            HotkeyAction::Convert => "Alt+Q",
+            HotkeyAction::Screenshot => "Alt+A",
+        }
+    }
+}
+
+impl SettingsHotkey for crate::models::Settings {
+    fn hotkey(&self, action: HotkeyAction) -> &str {
+        match action {
+            HotkeyAction::Launcher => &self.launcher_hotkey,
+            HotkeyAction::Clipboard => &self.clipboard_hotkey,
+            HotkeyAction::Convert => &self.convert_hotkey,
+            HotkeyAction::Screenshot => &self.screenshot_hotkey,
+        }
+    }
+}
+
+/// 从 Settings 读取动作对应的热键值
+pub trait SettingsHotkey {
+    fn hotkey(&self, action: HotkeyAction) -> &str;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,7 +165,14 @@ fn 只有从隐藏打开划词面板才读取选区() {
     }
 }
 
-fn dispatch_hotkey(app: &AppHandle, mode: OverlayMode) -> Result<(), AppError> {
+/// Linux：PRIMARY 选区与焦点无关，先显示窗口再异步读取，避免读取阻塞热键响应。
+#[cfg(target_os = "linux")]
+fn dispatch_hotkey(
+    app: &AppHandle,
+    mode: OverlayMode,
+    selection_pending: Arc<AtomicBool>,
+) -> Result<(), AppError> {
+    let started = Instant::now();
     let Some(window) = app.get_webview_window("overlay") else {
         return Ok(());
     };
@@ -113,12 +181,98 @@ fn dispatch_hotkey(app: &AppHandle, mode: OverlayMode) -> Result<(), AppError> {
     if state == OverlayState::Hiding {
         return Ok(());
     }
-    let prefill = if reads_selection(state, mode) {
-        crate::services::selection::capture_selected_text(app, SelectionSource::capture())
+    let needs_prefill = reads_selection(state, mode);
+    let shown_revision = overlay.show_from_hotkey(&window, mode, revision, None)?;
+    if let (true, Some(shown_revision)) = (needs_prefill, shown_revision) {
+        spawn_async_prefill(
+            app.clone(),
+            window.clone(),
+            mode,
+            shown_revision,
+            selection_pending,
+        );
+    }
+    log::info!(
+        "hotkey dispatch: mode={:?}, shown in {}ms, async_prefill={}",
+        mode,
+        started.elapsed().as_millis(),
+        needs_prefill
+    );
+    Ok(())
+}
+
+/// 其他平台：UIA / 回退依赖目标窗口仍在前台，必须在显示前读取；
+/// 但整个读取受固定预算约束，超时直接显示浮层并放弃预填。
+#[cfg(not(target_os = "linux"))]
+fn dispatch_hotkey(
+    app: &AppHandle,
+    mode: OverlayMode,
+    _selection_pending: Arc<AtomicBool>,
+) -> Result<(), AppError> {
+    let started = Instant::now();
+    let Some(window) = app.get_webview_window("overlay") else {
+        return Ok(());
+    };
+    let overlay = app.state::<OverlayManager>();
+    let (state, revision) = overlay.hotkey_snapshot()?;
+    if state == OverlayState::Hiding {
+        return Ok(());
+    }
+    let needs_prefill = reads_selection(state, mode);
+    let prefill = if needs_prefill {
+        let budget = PrefillBudget::after(HOTKEY_PREFILL_BUDGET);
+        let source = SelectionSource::capture();
+        crate::services::selection::capture_selected_text(app, source, budget)
     } else {
         None
     };
-    overlay.show_from_hotkey(&window, mode, revision, prefill)
+    let selection_ms = started.elapsed().as_millis();
+    let has_prefill = prefill.is_some();
+    overlay.show_from_hotkey(&window, mode, revision, prefill)?;
+    log::info!(
+        "hotkey dispatch: mode={:?}, selection={}ms, prefill={}, total={}ms",
+        mode,
+        selection_ms,
+        has_prefill,
+        started.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+/// Linux：浮层显示后异步读取选区；结果只在仍是同一次显示时预填。
+#[cfg(target_os = "linux")]
+fn spawn_async_prefill(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    mode: OverlayMode,
+    shown_revision: u64,
+    selection_pending: Arc<AtomicBool>,
+) {
+    let Some(permit) = SelectionPermit::acquire(&selection_pending) else {
+        log::info!("[selection] async prefill skipped: previous read in progress");
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("quick-prefill".into())
+        .spawn(move || {
+            let _permit = permit;
+            let budget = PrefillBudget::after(ASYNC_PREFILL_TIMEOUT);
+            let source = SelectionSource::capture();
+            let Some(text) =
+                crate::services::selection::capture_selected_text(&app, source, budget)
+            else {
+                return;
+            };
+            let overlay = app.state::<OverlayManager>();
+            match overlay.deliver_prefill(&window, mode, shown_revision, &text) {
+                Ok(true) => log::info!("[selection] async prefill delivered"),
+                Ok(false) => log::info!("[selection] async prefill discarded: overlay changed"),
+                Err(error) => log::warn!("[selection] async prefill failed: {}", error),
+            }
+        });
+    if let Err(error) = spawned {
+        log::warn!("could not start selection prefill worker: {}", error);
+    }
 }
 
 impl HotkeyManager {
@@ -166,13 +320,51 @@ impl HotkeyManager {
                     if is_suspended {
                         return;
                     }
-                    let Some(permit) = SelectionPermit::acquire(&selection_pending) else {
+                    // 截图进行中忽略所有热键，避免浮层/剪贴板叠在全屏截图上
+                    if crate::services::screenshot::is_active(&app_clone) {
+                        log::debug!("hotkey {:?} ignored during screenshot", action_clone);
                         return;
+                    }
+
+                    // 截图不读取划词选区，必须在 SelectionPermit 之前分流
+                    if action_clone == HotkeyAction::Screenshot {
+                        let app = app_clone.clone();
+                        if let Err(error) = std::thread::Builder::new()
+                            .name("quick-screenshot".into())
+                            .spawn(move || {
+                                if let Err(error) =
+                                    crate::services::screenshot::ScreenshotManager::begin(&app)
+                                {
+                                    log::warn!("screenshot hotkey failed: {}", error);
+                                }
+                            })
+                        {
+                            log::warn!("could not start screenshot worker: {}", error);
+                        }
+                        return;
+                    }
+
+                    // Windows 预读选区期间忽略重复热键；Linux 显示后才异步读取，
+                    // 不能因此拦住下一次热键（过期结果由 revision 拒绝）。
+                    let permit: Option<Arc<SelectionPermit>> = {
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let Some(permit) = SelectionPermit::acquire(&selection_pending) else {
+                                return;
+                            };
+                            Some(permit)
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            None
+                        }
                     };
+                    let pending_for_worker = selection_pending.clone();
                     let mode = match action_clone {
                         HotkeyAction::Launcher => OverlayMode::Launcher,
                         HotkeyAction::Clipboard => OverlayMode::Clipboard,
                         HotkeyAction::Convert => OverlayMode::Convert,
+                        HotkeyAction::Screenshot => return,
                     };
                     let worker_app = app_clone.clone();
                     // 界面线程必须继续处理窗口和剪贴板消息。
@@ -180,7 +372,9 @@ impl HotkeyManager {
                         .name("quick-hotkey".into())
                         .spawn(move || {
                             let _permit = permit;
-                            if let Err(error) = dispatch_hotkey(&worker_app, mode) {
+                            if let Err(error) =
+                                dispatch_hotkey(&worker_app, mode, pending_for_worker)
+                            {
                                 log::warn!("overlay hotkey {:?} failed: {}", mode, error);
                             }
                         })

@@ -8,7 +8,7 @@
 
 ### 1.1 应用分支
 
-短生命期只读连接读 `app_index` 与 `usage_stat`，`services/ranking.rs` 纯函数打分：
+`services/launcher_cache.rs::LauncherCache` 在内存中缓存 `app_index` + `usage_stat` 快照：首次查询或启动时后台重建后从数据库加载，索引重建成功、启动应用成功后同步刷新/原地更新。设置由 `services/settings_cache.rs::SettingsCache` 单独缓存。命中缓存时查询不再打开 SQLite，`services/ranking.rs` 纯函数打分：
 
 ```
 score = match × (1 + ln(1+use_count) × 0.5^(days_since/14)) × source_weight
@@ -58,9 +58,9 @@ pub enum LauncherKind { App, File, Command, Translate, Search }
 
 与转换共用 `services::selection::capture_selected_text`：
 
-1. Windows 走 UIA（焦点元素 + 祖先回溯，500ms 超时）
-2. UIA 失败后走可选 Ctrl+C 回退（设置控制）
-3. 后台先读选区再显示浮层，读到选区时发送 `launcher://prefill`
+1. 读取选区走 `PrefillBudget` 时间预算（热键路径 80ms）：Linux 先显示浮层再异步读取，读到且仍是同一次显示时发送 `launcher://prefill`；Windows 在显示前限时走 UIA（焦点元素 + 祖先回溯），预算内失败再走可选 Ctrl+C 回退，预算耗尽立即显示并放弃预填
+2. 预填只发送给启动器 / 转换模式；前端不覆盖用户已输入内容
+3. 查询请求与设置读取直接走内存缓存
 
 ## 4. 命令分支
 

@@ -15,8 +15,8 @@
       {
         "title": "Quick",
         "label": "overlay",
-        "width": 640,
-        "height": 480,
+        "width": 696,
+        "height": 536,
         "resizable": false,
         "fullscreen": false,
         "visible": false,

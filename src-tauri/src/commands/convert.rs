@@ -2,7 +2,8 @@
 
 use crate::error::AppError;
 use crate::models::{ConvertGroup, ConvertItem, ConvertQueryResult, Settings};
-use crate::services::storage::{ClipboardStorage, DbPath};
+use crate::services::settings_cache::SettingsCache;
+use crate::services::storage::DbPath;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use md5::{Digest, Md5};
 use std::path::PathBuf;
@@ -26,14 +27,12 @@ pub async fn convert_query(
         return Err(AppError::Internal("输入内容过长（超过 1MB）".to_string()));
     }
 
-    // 2. 读取设置
+    // 2. 读取设置（内存缓存；仅首次回源数据库）
     let path = db_path(&app)?;
-    let settings = tauri::async_runtime::spawn_blocking(move || {
-        let storage = ClipboardStorage::open_readonly_at(&path)?;
-        Ok::<Settings, AppError>(storage.load_settings())
-    })
-    .await
-    .map_err(|e| AppError::Internal(format!("convert_query failed: {}", e)))??;
+    let cache = app.state::<SettingsCache>().inner().clone();
+    let settings = tauri::async_runtime::spawn_blocking(move || cache.get_or_load(&path))
+        .await
+        .map_err(|e| AppError::Internal(format!("convert_query failed: {}", e)))?;
 
     // 3. 调用转换逻辑
     let result = convert(&input, &settings);

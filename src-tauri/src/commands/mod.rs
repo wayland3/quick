@@ -1,6 +1,7 @@
 pub mod clipboard;
 pub mod convert;
 pub mod launcher;
+pub mod screenshot;
 pub mod settings;
 
 use crate::error::AppError;
@@ -177,12 +178,8 @@ pub async fn hotkey_rebind(
     accelerator: String,
 ) -> Result<bool, AppError> {
     let hotkey_manager = app.state::<HotkeyManager>();
-    let action_enum = match action.as_str() {
-        "launcher" => HotkeyAction::Launcher,
-        "clipboard" => HotkeyAction::Clipboard,
-        "convert" => HotkeyAction::Convert,
-        _ => return Err(AppError::Internal(format!("invalid action: {}", action))),
-    };
+    let action_enum = HotkeyAction::from_str(&action)
+        .ok_or_else(|| AppError::Internal(format!("invalid action: {}", action)))?;
 
     let success = hotkey_manager.rebind(&app, action_enum, &accelerator)?;
 
@@ -197,6 +194,9 @@ pub async fn hotkey_rebind(
             Some(path) => {
                 let action_clone = action.clone();
                 let accelerator_clone = accelerator.clone();
+                let cache = app
+                    .try_state::<crate::services::settings_cache::SettingsCache>()
+                    .map(|state| state.inner().clone());
 
                 tauri::async_runtime::spawn(async move {
                     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -204,7 +204,11 @@ pub async fn hotkey_rebind(
                     })
                     .await;
                     match result {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(())) => {
+                            if let Some(cache) = cache {
+                                cache.update_hotkey(&action, &accelerator);
+                            }
+                        }
                         Ok(Err(e)) => log::warn!("hotkey rebind persisted failed: {}", e),
                         Err(e) => log::warn!("hotkey rebind persist join failed: {}", e),
                     }
@@ -226,11 +230,13 @@ fn persist_hotkey_setting(
     let mut storage = crate::services::storage::ClipboardStorage::open_write_at(path)?;
     storage.transaction_update_settings(|current| {
         let mut next = current.clone();
-        match action {
-            "launcher" => next.launcher_hotkey = accelerator.to_string(),
-            "clipboard" => next.clipboard_hotkey = accelerator.to_string(),
-            "convert" => next.convert_hotkey = accelerator.to_string(),
-            _ => {}
+        if let Some(action) = HotkeyAction::from_str(action) {
+            match action {
+                HotkeyAction::Launcher => next.launcher_hotkey = accelerator.to_string(),
+                HotkeyAction::Clipboard => next.clipboard_hotkey = accelerator.to_string(),
+                HotkeyAction::Convert => next.convert_hotkey = accelerator.to_string(),
+                HotkeyAction::Screenshot => next.screenshot_hotkey = accelerator.to_string(),
+            }
         }
         Ok(next)
     })?;
@@ -240,24 +246,16 @@ fn persist_hotkey_setting(
 #[tauri::command]
 pub async fn hotkey_suspend(app: tauri::AppHandle, action: String) -> Result<(), AppError> {
     let hotkey_manager = app.state::<HotkeyManager>();
-    let action_enum = match action.as_str() {
-        "launcher" => HotkeyAction::Launcher,
-        "clipboard" => HotkeyAction::Clipboard,
-        "convert" => HotkeyAction::Convert,
-        _ => return Err(AppError::Internal(format!("invalid action: {}", action))),
-    };
+    let action_enum = HotkeyAction::from_str(&action)
+        .ok_or_else(|| AppError::Internal(format!("invalid action: {}", action)))?;
     hotkey_manager.suspend(action_enum)
 }
 
 #[tauri::command]
 pub async fn hotkey_resume(app: tauri::AppHandle, action: String) -> Result<(), AppError> {
     let hotkey_manager = app.state::<HotkeyManager>();
-    let action_enum = match action.as_str() {
-        "launcher" => HotkeyAction::Launcher,
-        "clipboard" => HotkeyAction::Clipboard,
-        "convert" => HotkeyAction::Convert,
-        _ => return Err(AppError::Internal(format!("invalid action: {}", action))),
-    };
+    let action_enum = HotkeyAction::from_str(&action)
+        .ok_or_else(|| AppError::Internal(format!("invalid action: {}", action)))?;
     hotkey_manager.resume(action_enum)
 }
 

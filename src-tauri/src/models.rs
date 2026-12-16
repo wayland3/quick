@@ -69,6 +69,17 @@ pub struct LauncherQueryResult {
     pub hint: Option<String>,
 }
 
+/// 截图窗口拉取的图像数据（`screenshot_payload` 返回）
+///
+/// 宽高是**物理像素**；前端用实际渲染尺寸换算裁剪，不依赖后端缩放。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenshotPayload {
+    pub shot_id: u64,
+    pub png_base64: String,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// 设置（存 settings 表，单条 JSON；v2 migration）
 ///
 /// 所有字段带 serde 默认值，旧版本 JSON 缺字段时自动补默认。
@@ -117,6 +128,9 @@ pub struct Settings {
     /// 快速转换热键
     #[serde(default = "default_convert_hotkey")]
     pub convert_hotkey: String,
+    /// 截图热键
+    #[serde(default = "default_screenshot_hotkey")]
+    pub screenshot_hotkey: String,
     /// 时间转换器开关
     #[serde(default = "default_true")]
     pub convert_time_enabled: bool,
@@ -214,6 +228,10 @@ fn default_excluded_apps() -> Vec<String> {
 fn default_convert_hotkey() -> String {
     "Alt+Q".to_string()
 }
+/// 截图热键默认值
+fn default_screenshot_hotkey() -> String {
+    "Alt+A".to_string()
+}
 /// 默认时区列表
 fn default_convert_timezones() -> Vec<String> {
     vec!["+8".to_string(), "0".to_string()] // UTC +8, UTC +0
@@ -236,6 +254,7 @@ impl Default for Settings {
             pause_recording: false,
             restore_clipboard_after_paste: false,
             convert_hotkey: default_convert_hotkey(),
+            screenshot_hotkey: default_screenshot_hotkey(),
             convert_time_enabled: true,
             convert_md5_enabled: true,
             convert_json_enabled: true,
@@ -266,17 +285,19 @@ impl Settings {
             ("启动器热键", &self.launcher_hotkey),
             ("剪贴板热键", &self.clipboard_hotkey),
             ("转换热键", &self.convert_hotkey),
+            ("截图热键", &self.screenshot_hotkey),
         ];
         for (name, accelerator) in hotkeys {
             validate_hotkey(accelerator).map_err(|reason| format!("{}：{}", name, reason))?;
         }
 
-        // 三个热键不能相同，否则必然注册冲突
-        if self.launcher_hotkey == self.clipboard_hotkey
-            || self.launcher_hotkey == self.convert_hotkey
-            || self.clipboard_hotkey == self.convert_hotkey
-        {
-            return Err("三个全局热键不能重复".to_string());
+        // 全局热键不能相同，否则必然注册冲突
+        for i in 0..hotkeys.len() {
+            for j in (i + 1)..hotkeys.len() {
+                if hotkeys[i].1 == hotkeys[j].1 {
+                    return Err(format!("{}与{}不能相同", hotkeys[i].0, hotkeys[j].0));
+                }
+            }
         }
 
         if !Self::VALID_RETENTION_DAYS.contains(&self.retention_days) {

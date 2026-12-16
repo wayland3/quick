@@ -126,6 +126,29 @@ describe('ConvertPanel', () => {
     await waitFor(() => expect(mockJsonDetailHide).toHaveBeenCalledTimes(1));
   });
 
+  it('首次挂载立即查询，不等待输入防抖', async () => {
+    render(<ConvertPanel />);
+    expect(mockConvertQuery).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByText('转换中…')).toBeNull());
+  });
+
+  it('用户已输入时迟到的划词预填不覆盖输入', async () => {
+    const onPrefillConsumed = vi.fn();
+    const { rerender } = render(
+      <ConvertPanel prefill="" onPrefillConsumed={onPrefillConsumed} />,
+    );
+    await waitFor(() => expect(mockConvertQuery).toHaveBeenCalled());
+
+    const input = screen.getByLabelText('转换输入') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'typed' } });
+    rerender(
+      <ConvertPanel prefill="late selection" onPrefillConsumed={onPrefillConsumed} />,
+    );
+
+    expect(input.value).toBe('typed');
+    expect(onPrefillConsumed).toHaveBeenCalledTimes(1);
+  });
+
   it('主浮层卸载时不覆盖详情窗口的失焦策略', async () => {
     mockConvertQuery.mockResolvedValue(jsonResult('{"a":1}'));
     const view = render(<ConvertPanel />);

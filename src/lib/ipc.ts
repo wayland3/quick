@@ -16,6 +16,14 @@ export interface HotkeyProbeResult {
   message: string;
 }
 
+/** 截图窗口拉取的图像数据（对应 Rust `ScreenshotPayload`） */
+export interface ScreenshotPayload {
+  shot_id: number;
+  png_base64: string;
+  width: number;
+  height: number;
+}
+
 /** 后端错误结构 */
 interface AppError {
   code: string;
@@ -30,6 +38,10 @@ const ERROR_MESSAGES: Record<string, string> = {
   'content.too_large': '内容过长（超过 256KB）',
   'hotkey.conflict': '热键已被其他程序占用',
   'hotkey.register_failed': '热键注册失败，请尝试更换',
+  'screenshot.capture_failed': '截图失败，请重试',
+  'screenshot.unsupported': '当前桌面环境不支持截图，请切换到 X11 会话或使用系统截图工具',
+  'screenshot.too_large': '截图数据过大，无法处理',
+  'screenshot.save_failed': '保存截图失败',
   'storage.error': '数据库操作失败',
   'settings.invalid': '设置值不合法',
   'launcher.launch_failed': '无法打开该应用，请确认它仍然安装',
@@ -135,17 +147,17 @@ export const ipc = {
   },
 
   async hotkeyRebind(
-    action: 'launcher' | 'clipboard' | 'convert',
+    action: 'launcher' | 'clipboard' | 'convert' | 'screenshot',
     accelerator: string,
   ): Promise<boolean> {
     return invokeWrapper<boolean>('hotkey_rebind', { action, accelerator });
   },
 
-  async hotkeySuspend(action: 'launcher' | 'clipboard' | 'convert'): Promise<void> {
+  async hotkeySuspend(action: 'launcher' | 'clipboard' | 'convert' | 'screenshot'): Promise<void> {
     return invokeWrapper<void>('hotkey_suspend', { action });
   },
 
-  async hotkeyResume(action: 'launcher' | 'clipboard' | 'convert'): Promise<void> {
+  async hotkeyResume(action: 'launcher' | 'clipboard' | 'convert' | 'screenshot'): Promise<void> {
     return invokeWrapper<void>('hotkey_resume', { action });
   },
 
@@ -192,6 +204,31 @@ export const ipc = {
 
   async clipboardSetRestoreAfterPaste(enabled: boolean): Promise<void> {
     return invokeWrapper<void>('clipboard_set_restore_after_paste', { enabled });
+  },
+
+  /** 取当前截图；shotId 传 0 表示「当前这次」 */
+  async screenshotPayload(shotId: number): Promise<ScreenshotPayload | null> {
+    return invokeWrapper<ScreenshotPayload | null>('screenshot_payload', { shotId });
+  },
+
+  async screenshotUiReady(shotId: number): Promise<void> {
+    return invokeWrapper<void>('screenshot_ui_ready', { shotId });
+  },
+
+  async screenshotCopy(shotId: number, pngBase64: string): Promise<void> {
+    return invokeWrapper<void>('screenshot_copy', { shotId, pngBase64 });
+  },
+
+  async screenshotSave(shotId: number, pngBase64: string, path: string): Promise<void> {
+    return invokeWrapper<void>('screenshot_save', { shotId, pngBase64, path });
+  },
+
+  async screenshotCancel(shotId: number): Promise<void> {
+    return invokeWrapper<void>('screenshot_cancel', { shotId });
+  },
+
+  async screenshotSetModal(active: boolean): Promise<void> {
+    return invokeWrapper<void>('screenshot_set_modal', { active });
   },
 
   async settingsGet(): Promise<Settings> {

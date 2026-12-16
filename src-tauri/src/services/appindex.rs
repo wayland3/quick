@@ -7,6 +7,7 @@
 
 use crate::error::AppError;
 use crate::platform::apps::{self, AppPathEntry, ResolvedShortcut, UwpApp};
+use crate::services::launcher_cache::LauncherCache;
 use crate::services::storage::{AppIndexRow, ClipboardStorage};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -676,13 +677,20 @@ pub struct IndexRefresher {
 
 impl IndexRefresher {
     /// 启动后台线程：立即重建一次索引，然后等待停止信号
-    pub fn start(db_path: PathBuf, lock: IndexRebuildLock) -> Self {
+    pub fn start(db_path: PathBuf, lock: IndexRebuildLock, cache: LauncherCache) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
             // 启动时立即重建一次；首启批量提取图标期间收到退出信号可提前结束
-            if let Err(error) = rebuild_index_with_stop(&db_path, &lock, Some(&stop_for_thread)) {
-                log::warn!("app index initial rebuild failed: {}", error);
+            match rebuild_index_with_stop(&db_path, &lock, Some(&stop_for_thread)) {
+                Ok(_) => {
+                    if let Err(error) = cache.reload(&db_path) {
+                        log::warn!("launcher cache reload after rebuild failed: {}", error);
+                    }
+                }
+                Err(error) => {
+                    log::warn!("app index initial rebuild failed: {}", error);
+                }
             }
             // 等待停止信号（不定时轮询）
             while !stop_for_thread.load(Ordering::Relaxed) {

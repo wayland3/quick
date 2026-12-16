@@ -102,6 +102,7 @@ describe('IPC 契约', () => {
         pause_recording: false,
         restore_clipboard_after_paste: false,
         convert_hotkey: 'Alt+Q',
+        screenshot_hotkey: 'Alt+A',
         convert_time_enabled: true,
         convert_md5_enabled: true,
         convert_json_enabled: true,

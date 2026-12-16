@@ -118,6 +118,13 @@ describe('剪贴板面板', () => {
     });
   });
 
+  it('首次挂载立即查询，不等待输入防抖', async () => {
+    vi.mocked(ipc.clipboardList).mockResolvedValue(listResult([item()]));
+    render(<ClipboardPanel />);
+    expect(ipc.clipboardList).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByText('示例文本')).toBeTruthy());
+  });
+
   it('连续输入只触发一次查询（80ms 防抖）', async () => {
     vi.mocked(ipc.clipboardList).mockResolvedValue(listResult([item()]));
 

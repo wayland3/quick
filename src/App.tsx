@@ -8,18 +8,28 @@ import { ConvertPanel } from './windows/ConvertPanel';
 import type { ConvertPanelRef } from './windows/ConvertPanel';
 import { SettingsPanel } from './windows/SettingsPanel';
 import { JsonDetailPanel } from './windows/JsonDetailPanel';
+import { ScreenshotOverlay } from './windows/ScreenshotOverlay';
 import { applyTheme } from './lib/theme';
 import type { Theme } from './lib/theme';
+
+/** 退场动画时长：与后端 OVERLAY_HIDE_ANIMATION_MS 及 CSS `qw-overlay-out` 一致 */
+const OVERLAY_EXIT_ANIMATION_MS = 90;
 
 function App() {
   const [toast, setToast] = useState<{ message: string; level: string } | null>(null);
   const [mode, setMode] = useState<string>('');
+  // 隐藏时保留面板挂载，播放退场动画后再卸载
+  const [closing, setClosing] = useState(false);
+  // 每次显示递增，保证快速连按（上次退场未结束又显示）时入场动画仍会重播
+  const [showCycle, setShowCycle] = useState(0);
   const [convertPrefill, setConvertPrefill] = useState<string>('');
   const [launcherPrefill, setLauncherPrefill] = useState<string>('');
   // 同步初始化，避免首帧渲染错误内容
   const [isSettingsWindow] = useState(() => getCurrentWindow().label === 'settings');
   const [isJsonDetailWindow] = useState(() => getCurrentWindow().label === 'json-detail');
+  const [isScreenshotWindow] = useState(() => getCurrentWindow().label === 'screenshot');
   const convertPanelRef = useRef<ConvertPanelRef>(null);
+  const exitTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!toast) return;
@@ -36,18 +46,32 @@ function App() {
     // 浮层相关监听只在 overlay 窗口注册。
     // 后端 `app.emit` 会广播到所有窗口，设置窗口若也注册这些监听，
     // 会误调 `overlay_show` 导致设置窗口被当作浮层显示。
-    if (!isSettingsWindow && !isJsonDetailWindow) {
+    if (!isSettingsWindow && !isJsonDetailWindow && !isScreenshotWindow) {
       // 监听 overlay://shown 事件（浮层显示后）
       const unlistenShown = listen<string>('overlay://shown', (event) => {
+        if (exitTimerRef.current !== null) {
+          window.clearTimeout(exitTimerRef.current);
+          exitTimerRef.current = null;
+        }
+        setClosing(false);
+        setShowCycle((cycle) => cycle + 1);
         setMode(event.payload);
-        showFailedHotkeys();
       });
 
-      // 监听 overlay://hidden 事件（浮层隐藏后）
+      // 监听 overlay://hidden 事件（浮层开始隐藏）
+      // 先播放退场动画，再卸载面板；窗口在后端延时后隐藏，透明窗口不会闪烁
       const unlistenHidden = listen('overlay://hidden', () => {
-        setMode('');
-        setLauncherPrefill('');
-        setConvertPrefill('');
+        setClosing(true);
+        if (exitTimerRef.current !== null) {
+          window.clearTimeout(exitTimerRef.current);
+        }
+        exitTimerRef.current = window.setTimeout(() => {
+          exitTimerRef.current = null;
+          setMode('');
+          setClosing(false);
+          setLauncherPrefill('');
+          setConvertPrefill('');
+        }, OVERLAY_EXIT_ANIMATION_MS);
       });
 
       // 监听启动器预填事件（划词读取完成后，浮层已显示）
@@ -92,6 +116,10 @@ function App() {
       window.addEventListener('keydown', handleKeyDown);
 
       return () => {
+        if (exitTimerRef.current !== null) {
+          window.clearTimeout(exitTimerRef.current);
+          exitTimerRef.current = null;
+        }
         unlistenShown.then(f => f());
         unlistenHidden.then(f => f());
         unlistenLauncherPrefill.then(f => f());
@@ -163,7 +191,12 @@ function App() {
       unlistenHotkeyFailed.then(f => f());
       unlistenSettingsChanged.then(f => f());
     };
-  }, [isSettingsWindow, isJsonDetailWindow]);
+  }, [isSettingsWindow, isJsonDetailWindow, isScreenshotWindow]);
+
+  // 截图窗口独立渲染：布局铺满显示器，不参与浮层状态机
+  if (isScreenshotWindow) {
+    return <ScreenshotOverlay />;
+  }
 
   // 如果是设置窗口，直接渲染设置面板
   if (isSettingsWindow) {
@@ -176,7 +209,15 @@ function App() {
   }
 
   return (
-    <main className="qw-root">
+    <main
+      className={closing ? 'qw-root qw-root--closing' : 'qw-root'}
+      // 窗口四周的透明留白用于绘制阴影；点在留白上等同点在面板外，按失焦语义关闭
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) {
+          ipc.overlayHide().catch(console.error);
+        }
+      }}
+    >
       {toast && (
         <div
           role="alert"
@@ -191,14 +232,20 @@ function App() {
       )}
 
       {mode === 'clipboard' ? (
-        <ClipboardPanel />
+        <ClipboardPanel key={showCycle} />
       ) : mode === 'launcher' ? (
         <LauncherPanel
+          key={showCycle}
           prefill={launcherPrefill}
           onPrefillConsumed={() => setLauncherPrefill('')}
         />
       ) : mode === 'convert' ? (
-        <ConvertPanel ref={convertPanelRef} prefill={convertPrefill} onPrefillConsumed={() => setConvertPrefill('')} />
+        <ConvertPanel
+          key={showCycle}
+          ref={convertPanelRef}
+          prefill={convertPrefill}
+          onPrefillConsumed={() => setConvertPrefill('')}
+        />
       ) : null}
     </main>
   );

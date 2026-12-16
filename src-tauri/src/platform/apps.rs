@@ -1200,7 +1200,7 @@ mod linux_impl {
         };
 
         // 计算未压缩大小（字节）
-        let bytes_per_pixel = (bit_depth as u64 * channels as u64 + 7) / 8;
+        let bytes_per_pixel = (bit_depth as u64 * channels as u64).div_ceil(8);
         let uncompressed_size = width as u64 * height as u64 * bytes_per_pixel;
 
         // 最小合理体积：未压缩大小的 0.5%，或至少 4KB，取较大值

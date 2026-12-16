@@ -58,6 +58,8 @@ export function ClipboardPanel() {
   const selectedIdRef = useRef<number | null>(null);
   const pendingNavRef = useRef<number | null>(null);
   const inputAtRef = useRef(0);
+  const initialisedRef = useRef(false);
+  const previousFilterRef = useRef<ClipFilter | null>(null);
 
   stateRef.current = { query, filter };
   itemsRef.current = items;
@@ -220,8 +222,20 @@ export function ClipboardPanel() {
     }
   }, []);
 
-  // 搜索 / 筛选变化：防抖 80ms 后重置到首屏
+  // 首次挂载与筛选切换立即查询；只有搜索输入走 80ms 防抖
   useEffect(() => {
+    if (!initialisedRef.current) {
+      initialisedRef.current = true;
+      previousFilterRef.current = filter;
+      void fetchAll(PAGE_SIZE);
+      return;
+    }
+    if (previousFilterRef.current !== filter) {
+      previousFilterRef.current = filter;
+      void fetchAll(PAGE_SIZE);
+      return;
+    }
+
     const timer = window.setTimeout(() => {
       void fetchAll(PAGE_SIZE);
     }, DEBOUNCE_MS);

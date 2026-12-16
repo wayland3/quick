@@ -165,7 +165,12 @@ fn hide_detail_window_inner(
     if check_setting {
         // 检查设置
         if let Some(path) = app.try_state::<crate::services::storage::DbPath>() {
-            if let Ok(storage) =
+            if let Some(cache) = app.try_state::<crate::services::settings_cache::SettingsCache>() {
+                if !cache.get_or_load(path.as_path()).json_detail_close_on_blur {
+                    log::info!("json detail blur hide skipped by setting");
+                    return Ok(());
+                }
+            } else if let Ok(storage) =
                 crate::services::storage::ClipboardStorage::open_readonly_at(path.as_path())
             {
                 let settings = storage.load_settings();

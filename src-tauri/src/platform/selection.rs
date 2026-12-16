@@ -10,26 +10,26 @@
 
 use std::time::{Duration, Instant};
 
-/// 单次读取超时：热键回调不能长时间阻塞
-const READ_TIMEOUT: Duration = Duration::from_millis(500);
-
 /// 读取前台窗口的选中文本（纯读取）
 ///
 /// 返回 None 表示无选中文本或读取失败（不区分，避免暴露内部错误）。
 /// 调用方必须在目标窗口仍处于前台时调用（通常即热键回调内、浮层显示前）。
-pub fn read_selected_text() -> Option<String> {
+/// `timeout` 是本次调用允许等待的上限，超时返回 None，后台线程会自行收尾，
+/// 不阻塞调用方。
+pub fn read_selected_text(timeout: Duration) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
-        windows_impl::read_selected_text()
+        windows_impl::read_selected_text(timeout)
     }
 
     #[cfg(target_os = "linux")]
     {
-        linux_impl::read_selected_text()
+        linux_impl::read_selected_text(timeout)
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
+        let _ = timeout;
         None
     }
 }
@@ -47,10 +47,12 @@ pub(crate) fn join_with_timeout<T: Send + 'static>(
         if handle.is_finished() {
             return handle.join().map_err(|_| ());
         }
-        if start.elapsed() > timeout {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
             return Err(());
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // 2ms 粒度：预算通常只有几十毫秒，10ms 轮询会白等一整格
+        std::thread::sleep((timeout - elapsed).min(Duration::from_millis(2)));
     }
 }
 
@@ -59,7 +61,8 @@ pub(crate) use windows_impl::FocusedCopyTarget;
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
-    use super::{join_with_timeout, READ_TIMEOUT};
+    use super::join_with_timeout;
+    use std::time::Duration;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED,
@@ -76,12 +79,15 @@ mod windows_impl {
     const MAX_DESCENDANTS: i32 = 64;
 
     /// 读取前台窗口的选中文本（在独立线程执行，带超时）
-    pub fn read_selected_text() -> Option<String> {
+    pub fn read_selected_text(timeout: Duration) -> Option<String> {
         let handle = std::thread::spawn(read_selected_text_inner);
-        match join_with_timeout(handle, READ_TIMEOUT) {
+        match join_with_timeout(handle, timeout) {
             Ok(text) => text,
             Err(_) => {
-                log::warn!("[selection] UIA read timeout");
+                log::warn!(
+                    "[selection] UIA read timeout after {}ms",
+                    timeout.as_millis()
+                );
                 None
             }
         }
@@ -394,29 +400,36 @@ mod windows_impl {
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
-    use super::{join_with_timeout, READ_TIMEOUT};
+    use super::join_with_timeout;
     use std::time::Duration;
     use x11_clipboard::Clipboard;
 
     /// 读取 X11 PRIMARY 选区（在独立线程执行，带超时）
-    pub fn read_selected_text() -> Option<String> {
-        let handle = std::thread::spawn(get_selected_text_inner);
-        match join_with_timeout(handle, READ_TIMEOUT) {
+    pub fn read_selected_text(timeout: Duration) -> Option<String> {
+        let handle = std::thread::spawn(move || get_selected_text_inner(timeout));
+        match join_with_timeout(handle, timeout) {
             Ok(text) => text,
             Err(_) => {
-                log::warn!("[selection] PRIMARY read timeout");
+                log::warn!(
+                    "[selection] PRIMARY read timeout after {}ms",
+                    timeout.as_millis()
+                );
                 None
             }
         }
     }
 
-    fn get_selected_text_inner() -> Option<String> {
+    fn get_selected_text_inner(timeout: Duration) -> Option<String> {
+        if timeout.is_zero() {
+            return None;
+        }
         let clipboard = Clipboard::new().ok()?;
         let primary = clipboard.getter.atoms.primary;
         let utf8_string = clipboard.getter.atoms.utf8_string;
+        let read_timeout = timeout.min(Duration::from_millis(100));
 
         clipboard
-            .load(primary, utf8_string, 4, Duration::from_millis(100))
+            .load(primary, utf8_string, 4, read_timeout)
             .ok()
             .and_then(|data| String::from_utf8(data).ok())
             .filter(|s| !s.trim().is_empty())
