@@ -39,6 +39,10 @@
 
 `lib.rs` 启动时把存储值向运行时反向同步一次：注册热键、对账自启、同步 `PasteOptions`。外部改动（手工禁用自启、别的程序抢占热键）在下次启动自动校正。
 
+## 终端命令页
+
+「命令」页编辑 `Settings.custom_commands`，走通用 `onUpdate('custom_commands', …)` 保存链路。保存后由 `settings_update` 的 `apply_side_effects` 调用 `services::custom_commands::reconcile` 重建 CLI 入口与 PATH；失败不回滚设置，错误通过 `settings://changed.errors` 提示。实现细节见 `docs/design/features/commands.md`。
+
 ## 常规页划词说明
 
 `SettingsPanel` 的 `GeneralTab` 底部渲染「划词读取说明」区块：

@@ -2,14 +2,19 @@
 //
 // 采集与编码在专用线程执行，不占用 Tauri 主线程。
 // 图像只在内存中（base64），取消/关闭即释放，不落临时文件。
+// 生命周期分支集中在 `state`（纯函数 + 表驱动测试），这里只执行动作。
+
+mod state;
 
 use crate::error::AppError;
 use crate::models::ScreenshotPayload;
 use crate::platform::focus::{self, ForegroundWindow, MonitorRect};
+use crate::services::pin::PinManager;
 use crate::services::window::{HideReason, OverlayManager};
 use base64::Engine;
+use state::{Event, Session, Step};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, PhysicalPosition};
 
@@ -35,11 +40,14 @@ struct ActiveShot {
     width: u32,
     height: u32,
     prev: Option<ForegroundWindow>,
+    /// 采集自哪块显示器（贴图定位用）
+    monitor: MonitorRect,
 }
 
 #[derive(Default)]
 struct Inner {
-    current: Option<ActiveShot>,
+    session: Session,
+    shot: Option<ActiveShot>,
     next_id: u64,
     ready: bool,
     /// 采集代次：取消时递增，让进行中的采集线程丢弃结果
@@ -70,6 +78,13 @@ impl ScreenshotManager {
         }
     }
 
+    /// 锁中毒后继续使用内部状态：截图是尽力而为的功能，宁可继续也不 panic
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::SeqCst)
     }
@@ -91,20 +106,38 @@ impl ScreenshotManager {
             return Ok(());
         }
 
-        // 采集代次：取消会让这次采集作废
-        let generation = manager.generation();
-        let result = manager.prepare(app, generation);
-        if let Err(error) = result {
-            manager.reset();
+        // Wayland 在采集前就拒绝：否则会先连 X11，用户看到的是内部错误
+        if crate::platform::screenshot::is_unsupported_session() {
+            manager.reset(app);
+            let error = AppError::ScreenshotUnsupported;
+            log::warn!("screenshot: unsupported session");
+            notify_failure(app, &error);
+            return Err(error);
+        }
+
+        let generation = {
+            let mut inner = manager.lock();
+            let steps = state::advance(&mut inner.session, Event::Trigger);
+            if steps.contains(&Step::StartCapture) {
+                Some(inner.generation)
+            } else {
+                None
+            }
+        };
+
+        let Some(generation) = generation else {
+            log::warn!("screenshot: session not idle, ignoring trigger");
+            manager.active.store(false, Ordering::SeqCst);
+            return Ok(());
+        };
+
+        if let Err(error) = manager.prepare(app, generation) {
+            manager.reset(app);
             log::error!("screenshot: prepare failed: {}", error);
             notify_failure(app, &error);
             return Err(error);
         }
         Ok(())
-    }
-
-    fn generation(&self) -> u64 {
-        self.inner.lock().map(|inner| inner.generation).unwrap_or(0)
     }
 
     /// 取显示器、隐藏浮层、启动采集线程
@@ -113,6 +146,7 @@ impl ScreenshotManager {
 
         // 恢复目标必须在隐藏浮层之前取：隐藏后 z-order 的下一个窗口不一定是用户原窗口
         let overlay = app.get_webview_window("overlay");
+        let shot_window = app.get_webview_window(WINDOW_LABEL);
         let overlay_visible = overlay
             .as_ref()
             .and_then(|window| window.is_visible().ok())
@@ -120,7 +154,10 @@ impl ScreenshotManager {
         let prev = if overlay_visible {
             app.state::<OverlayManager>().prev_window()
         } else {
-            focus::capture_foreground().filter(|window| window.pid != std::process::id())
+            // 排除本进程的浮层 / 截图窗口，但保留设置窗口作为恢复目标
+            focus::capture_foreground().filter(|window| {
+                !focus::is_transient_overlay(window, overlay.as_ref(), shot_window.as_ref())
+            })
         };
 
         if overlay_visible {
@@ -134,6 +171,9 @@ impl ScreenshotManager {
             }
         }
 
+        // 贴图会盖在冻结画面上、也会被截进画面：采集前统一隐藏，结束后恢复
+        app.state::<PinManager>().hide_all(app);
+
         let app_handle = app.clone();
         std::thread::Builder::new()
             .name("quick-screenshot".into())
@@ -141,7 +181,7 @@ impl ScreenshotManager {
                 if let Err(error) = run_capture(&app_handle, generation, monitor, prev) {
                     log::error!("screenshot: capture failed: {}", error);
                     if let Some(manager) = app_handle.try_state::<ScreenshotManager>() {
-                        manager.reset();
+                        manager.reset(&app_handle);
                     }
                     notify_failure(&app_handle, &error);
                 }
@@ -153,20 +193,25 @@ impl ScreenshotManager {
         Ok(())
     }
 
-    fn reset(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.current = None;
+    /// 失败兜底：回到空闲并作废进行中的采集
+    fn reset(&self, app: &tauri::AppHandle) {
+        {
+            let mut inner = self.lock();
+            inner.session = Session::default();
+            inner.shot = None;
             inner.ready = false;
             inner.generation = inner.generation.wrapping_add(1);
         }
         self.active.store(false, Ordering::SeqCst);
         self.modal.store(false, Ordering::SeqCst);
+        // 采集失败也要把截图期间隐藏的贴图放出来
+        app.state::<PinManager>().show_all(app);
     }
 
     /// 按 shot_id 取图像；shot_id 为 0 表示「当前这次」，过期 id 返回 None
     pub fn payload(&self, shot_id: u64) -> Option<ScreenshotPayload> {
-        let inner = self.inner.lock().ok()?;
-        let shot = inner.current.as_ref()?;
+        let inner = self.lock();
+        let shot = inner.shot.as_ref()?;
         if shot_id != 0 && shot.id != shot_id {
             return None;
         }
@@ -178,83 +223,74 @@ impl ScreenshotManager {
         })
     }
 
+    /// 当前截图所在显示器矩形（贴图定位用）
+    pub fn monitor_for(&self, shot_id: u64) -> Option<MonitorRect> {
+        self.lock()
+            .shot
+            .as_ref()
+            .filter(|shot| shot.id == shot_id)
+            .map(|shot| shot.monitor)
+    }
+
     /// 前端图像解码完成
     pub fn mark_ready(&self, shot_id: u64) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if inner.current.as_ref().map(|shot| shot.id) == Some(shot_id) {
-                inner.ready = true;
-            }
+        let mut inner = self.lock();
+        if inner.shot.as_ref().map(|shot| shot.id) == Some(shot_id) {
+            inner.ready = true;
         }
     }
 
     /// 当前截图是否仍是该 shot_id
     pub fn contains(&self, shot_id: u64) -> bool {
-        self.inner
-            .lock()
-            .map(|inner| inner.current.as_ref().map(|shot| shot.id) == Some(shot_id))
-            .unwrap_or(false)
+        self.lock()
+            .shot
+            .as_ref()
+            .is_some_and(|shot| shot.id == shot_id)
     }
 
     /// 结束一次截图：隐藏窗口、清空内存、恢复焦点
     pub fn finish(&self, app: &tauri::AppHandle, shot_id: u64) -> Result<(), AppError> {
-        let prev = {
-            let mut inner = self
-                .inner
-                .lock()
-                .map_err(|_| AppError::Internal("screenshot state lock poisoned".into()))?;
-            match inner.current.take() {
-                Some(shot) if shot.id == shot_id => shot.prev,
-                Some(shot) => {
-                    // 过期请求：把当前截图放回去
-                    inner.current = Some(shot);
-                    log::debug!("screenshot: finish ignored for stale shot {}", shot_id);
-                    return Ok(());
-                }
-                None => return Ok(()),
+        let (steps, prev) = {
+            let mut inner = self.lock();
+            let steps = state::advance(&mut inner.session, Event::Finish { shot_id });
+            if steps.contains(&Step::Ignore) {
+                log::debug!("screenshot: finish ignored for stale shot {}", shot_id);
+                return Ok(());
             }
+            let prev = if steps.contains(&Step::ClearShot) {
+                inner.shot.take().and_then(|shot| shot.prev)
+            } else {
+                None
+            };
+            (steps, prev)
         };
 
-        if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
-            if let Err(error) = window.hide() {
-                log::warn!("screenshot: hide window failed: {}", error);
-            }
-        }
-
-        self.active.store(false, Ordering::SeqCst);
-        self.modal.store(false, Ordering::SeqCst);
-
-        if let Some(prev) = prev {
-            std::thread::spawn(move || {
-                if let Err(error) = focus::restore(&prev, 150) {
-                    log::warn!("screenshot: focus restoration failed: {}", error);
-                }
-            });
-        }
-
+        self.apply(app, &steps, prev);
         log::info!("screenshot: finished shot {}", shot_id);
         Ok(())
     }
 
     /// 关闭窗口（失焦 / CloseRequested）；只结束当前截图
     pub fn cancel(&self, app: &tauri::AppHandle) {
-        let shot_id = self
-            .inner
-            .lock()
-            .ok()
-            .and_then(|inner| inner.current.as_ref().map(|shot| shot.id));
-        match shot_id {
-            Some(shot_id) => {
-                if let Err(error) = self.finish(app, shot_id) {
-                    log::warn!("screenshot: cancel failed: {}", error);
-                }
+        let (steps, prev) = {
+            let mut inner = self.lock();
+            let steps = state::advance(&mut inner.session, Event::Cancel);
+            if steps.contains(&Step::Ignore) {
+                return;
             }
-            // 采集还没结束就取消：作废代次，采集线程会丢弃结果
-            None if self.is_active() => {
-                log::info!("screenshot: cancelled during capture");
-                self.reset();
+            if steps.contains(&Step::InvalidateCapture) {
+                inner.generation = inner.generation.wrapping_add(1);
             }
-            None => {}
-        }
+            let prev = if steps.contains(&Step::ClearShot) {
+                inner.shot.take().and_then(|shot| shot.prev)
+            } else {
+                None
+            };
+            (steps, prev)
+        };
+
+        self.apply(app, &steps, prev);
+        log::info!("screenshot: cancelled");
     }
 
     /// 失焦后延迟确认，避免保存对话框 / 系统弹窗导致误取消
@@ -280,6 +316,33 @@ impl ScreenshotManager {
                 manager.cancel(&app);
             }
         });
+    }
+
+    /// 执行状态机返回的动作
+    fn apply(&self, app: &tauri::AppHandle, steps: &[Step], prev: Option<ForegroundWindow>) {
+        if steps.contains(&Step::HideWindow) {
+            if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+                if let Err(error) = window.hide() {
+                    log::warn!("screenshot: hide window failed: {}", error);
+                }
+            }
+        }
+
+        // 恢复贴图要在恢复焦点之前：贴图 show 可能会激活窗口
+        app.state::<PinManager>().show_all(app);
+
+        self.active.store(false, Ordering::SeqCst);
+        self.modal.store(false, Ordering::SeqCst);
+
+        if steps.contains(&Step::RestoreFocus) {
+            if let Some(prev) = prev {
+                std::thread::spawn(move || {
+                    if let Err(error) = focus::restore(&prev, 150) {
+                        log::warn!("screenshot: focus restoration failed: {}", error);
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -312,28 +375,33 @@ fn run_capture(
         .ok_or_else(|| AppError::Internal("screenshot manager unavailable".into()))?;
 
     let shot_id = {
-        let mut inner = manager
-            .inner
-            .lock()
-            .map_err(|_| AppError::Internal("screenshot state lock poisoned".into()))?;
+        let mut inner = manager.lock();
         // 采集期间被取消：丢弃结果，也不再弹窗
         if inner.generation != generation {
             log::info!("screenshot: capture result discarded (cancelled)");
             return Ok(());
         }
         inner.next_id = inner.next_id.wrapping_add(1);
+        let id = inner.next_id;
         inner.ready = false;
-        inner.current = Some(ActiveShot {
-            id: inner.next_id,
+        inner.shot = Some(ActiveShot {
+            id,
             png_base64,
             width: image.width,
             height: image.height,
             prev,
+            monitor,
         });
-        inner.next_id
+        let steps = state::advance(&mut inner.session, Event::Captured { shot_id: id });
+        debug_assert!(steps.contains(&Step::AwaitFirstFrame));
+        id
     };
 
     let (window, created) = ensure_window(app)?;
+    // 保存对话框期间会临时取消置顶，每次截图都恢复，避免窗口被别的应用压住
+    if let Err(error) = window.set_always_on_top(true) {
+        log::warn!("screenshot: restore topmost failed: {}", error);
+    }
     window.set_fullscreen_on_monitor(PhysicalPosition::new(monitor.x as f64, monitor.y as f64))?;
 
     // 事件只发给截图窗口；窗口首次创建可能错过，前端挂载后还会主动拉 payload
@@ -352,16 +420,13 @@ fn run_capture(
     let deadline = Instant::now() + timeout;
     let mut aborted = false;
     loop {
-        let (ready, alive) = manager
-            .inner
-            .lock()
-            .map(|inner| {
-                (
-                    inner.ready,
-                    inner.current.as_ref().map(|shot| shot.id) == Some(shot_id),
-                )
-            })
-            .unwrap_or((false, false));
+        let (ready, alive) = {
+            let inner = manager.lock();
+            (
+                inner.ready,
+                inner.shot.as_ref().map(|shot| shot.id) == Some(shot_id),
+            )
+        };
         if !alive {
             aborted = true;
             break;
@@ -379,6 +444,16 @@ fn run_capture(
     }
 
     window.show()?;
+
+    // 先进入 Selecting：show 之后到设焦点之间可能收到失焦事件，
+    // 若仍停在 Capturing，取消会走「窗口未显示」分支而不隐藏窗口。
+    {
+        let mut inner = manager.lock();
+        if inner.shot.as_ref().map(|shot| shot.id) == Some(shot_id) {
+            state::advance(&mut inner.session, Event::Revealed);
+        }
+    }
+
     if let Err(error) = window.set_focus() {
         log::warn!("screenshot: set_focus failed: {}", error);
     }

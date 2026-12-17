@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "跨平台常驻效率工具"
 authors = ["Quick Team"]
 edition = "2021"
+# 存在 quick-cli 附加 bin 时，cargo/tauri 需要显式指定主程序
+default-run = "quick"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -38,6 +40,8 @@ md-5 = "0.10"
 urlencoding = "2.1"
 # 截图 PNG 的 IPC 编解码（复用锁文件里已有的 0.23.1）
 base64 = "0.23"
+# 截图「另存为」原生对话框
+tauri-plugin-dialog = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -69,6 +73,10 @@ enigo = "0.2"
 x11-clipboard = "0.9"
 # X11 截图：GetImage + RandR 显示器枚举
 x11rb = { version = "0.13", features = ["image", "randr"] }
+
+[[bin]]
+name = "quick-cli"
+path = "src/bin/quick_cli.rs"
 
 [features]
 default = ["custom-protocol"]

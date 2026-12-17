@@ -2,6 +2,7 @@
 // 统一入口，业务侧只订阅动作事件
 
 use crate::error::AppError;
+use crate::services::convert_session::ConvertSession;
 #[cfg(target_os = "linux")]
 use crate::services::selection::ASYNC_PREFILL_TIMEOUT;
 #[cfg(not(target_os = "linux"))]
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
@@ -148,6 +149,30 @@ fn reads_selection(state: OverlayState, mode: OverlayMode) -> bool {
     state == OverlayState::Hidden && mode != OverlayMode::Clipboard
 }
 
+/// 转换热键：如果浮层正在关闭，等关闭动画结束（最多 200ms）再取快照
+fn convert_snapshot_after_hide(overlay: &OverlayManager) -> Option<(OverlayState, u64)> {
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        let (state, revision) = overlay.hotkey_snapshot().ok()?;
+        if state != OverlayState::Hiding {
+            return Some((state, revision));
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// 转换热键在已显示状态下的重开预填：只有当前就是转换时才沿用链式值
+fn convert_restart_prefill(app: &AppHandle, overlay: &OverlayManager) -> Option<String> {
+    if overlay.get_mode() != Some(OverlayMode::Convert) {
+        return None;
+    }
+    app.try_state::<ConvertSession>()
+        .and_then(|session| session.restart_prefill())
+}
+
 #[test]
 fn 只有从隐藏打开划词面板才读取选区() {
     assert!(reads_selection(OverlayState::Hidden, OverlayMode::Convert));
@@ -177,10 +202,31 @@ fn dispatch_hotkey(
         return Ok(());
     };
     let overlay = app.state::<OverlayManager>();
-    let (state, revision) = overlay.hotkey_snapshot()?;
-    if state == OverlayState::Hiding {
+    let (state, revision) = if mode == OverlayMode::Convert {
+        // 转换永远是「打开」：正在关闭就等它关完
+        match convert_snapshot_after_hide(&overlay) {
+            Some(snapshot) => snapshot,
+            None => return Ok(()),
+        }
+    } else {
+        let snapshot = overlay.hotkey_snapshot()?;
+        if snapshot.0 == OverlayState::Hiding {
+            return Ok(());
+        }
+        snapshot
+    };
+
+    // 转换已打开：内容级重启，用当前高亮结果（或最近输入）预填下一次
+    if mode == OverlayMode::Convert && state != OverlayState::Hidden {
+        let prefill = convert_restart_prefill(app, &overlay);
+        overlay.restart_from_hotkey(&window, mode, revision, prefill)?;
+        log::info!(
+            "hotkey dispatch: convert restart in {}ms",
+            started.elapsed().as_millis()
+        );
         return Ok(());
     }
+
     let needs_prefill = reads_selection(state, mode);
     let shown_revision = overlay.show_from_hotkey(&window, mode, revision, None)?;
     if let (true, Some(shown_revision)) = (needs_prefill, shown_revision) {
@@ -214,10 +260,31 @@ fn dispatch_hotkey(
         return Ok(());
     };
     let overlay = app.state::<OverlayManager>();
-    let (state, revision) = overlay.hotkey_snapshot()?;
-    if state == OverlayState::Hiding {
+    let (state, revision) = if mode == OverlayMode::Convert {
+        // 转换永远是「打开」：正在关闭就等它关完
+        match convert_snapshot_after_hide(&overlay) {
+            Some(snapshot) => snapshot,
+            None => return Ok(()),
+        }
+    } else {
+        let snapshot = overlay.hotkey_snapshot()?;
+        if snapshot.0 == OverlayState::Hiding {
+            return Ok(());
+        }
+        snapshot
+    };
+
+    // 转换已打开：内容级重启，用当前高亮结果（或最近输入）预填下一次
+    if mode == OverlayMode::Convert && state != OverlayState::Hidden {
+        let prefill = convert_restart_prefill(app, &overlay);
+        overlay.restart_from_hotkey(&window, mode, revision, prefill)?;
+        log::info!(
+            "hotkey dispatch: convert restart in {}ms",
+            started.elapsed().as_millis()
+        );
         return Ok(());
     }
+
     let needs_prefill = reads_selection(state, mode);
     let prefill = if needs_prefill {
         let budget = PrefillBudget::after(HOTKEY_PREFILL_BUDGET);

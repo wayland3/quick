@@ -1,12 +1,15 @@
 pub mod appindex;
 pub mod clipboard;
 pub mod commands;
+pub mod convert_session;
+pub mod custom_commands;
 pub mod hotkey;
 pub mod jsondetail;
 pub mod launcher_cache;
 pub mod logging;
 pub mod notify;
 pub mod paste;
+pub mod pin;
 pub mod query;
 pub mod ranking;
 pub mod retention;

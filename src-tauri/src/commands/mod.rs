@@ -1,6 +1,7 @@
 pub mod clipboard;
 pub mod convert;
 pub mod launcher;
+pub mod pin;
 pub mod screenshot;
 pub mod settings;
 

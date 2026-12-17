@@ -1,3 +1,4 @@
+use crate::command_macros::{validate_custom_commands, CustomCommand};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +76,17 @@ pub struct LauncherQueryResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScreenshotPayload {
     pub shot_id: u64,
+    pub png_base64: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 贴图窗口拉取的图像数据（`pin_payload` 返回）
+///
+/// 贴图窗口尺寸已由后端按物理像素设置，前端只需铺满窗口。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinPayload {
+    pub pin_id: u64,
     pub png_base64: String,
     pub width: u32,
     pub height: u32,
@@ -162,6 +174,9 @@ pub struct Settings {
     /// JSON 详情窗口失焦时自动关闭（默认开）
     #[serde(default = "default_true")]
     pub json_detail_close_on_blur: bool,
+    /// 终端命令宏（名称 + sh 模板），由 quick-cli 在终端中执行
+    #[serde(default)]
+    pub custom_commands: Vec<CustomCommand>,
 }
 
 /// 搜索引擎配置
@@ -265,6 +280,7 @@ impl Default for Settings {
             search_engines: default_search_engines(),
             selection_copy_fallback: true,
             json_detail_close_on_blur: true,
+            custom_commands: Vec::new(),
         }
     }
 }
@@ -366,6 +382,8 @@ impl Settings {
                 return Err("搜索引擎 URL 必须以 https:// 开头".to_string());
             }
         }
+
+        validate_custom_commands(&self.custom_commands)?;
 
         Ok(())
     }
@@ -686,7 +704,21 @@ mod settings_tests {
         assert!(!settings.restore_clipboard_after_paste);
         // 划词 Ctrl+C 回退：新增字段对旧 JSON 补默认开
         assert!(settings.selection_copy_fallback);
+        assert!(settings.custom_commands.is_empty());
         assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 非法终端命令让设置校验失败() {
+        let settings = Settings {
+            custom_commands: vec![crate::command_macros::CustomCommand {
+                name: "g/c".to_string(),
+                template: "echo hi".to_string(),
+            }],
+            ..Settings::default()
+        };
+        assert!(settings.validate().is_err());
     }
 
     #[test]

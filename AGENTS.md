@@ -82,6 +82,7 @@ quick/
 | 启动器功能规格               | `docs/product/features/launcher.md`  | 改启动器时   |
 | 剪贴板历史功能规格           | `docs/product/features/clipboard.md` | 改剪贴板时   |
 | 快速转换功能规格             | `docs/product/features/convert.md`   | 改转换功能时 |
+| 终端命令功能规格             | `docs/product/features/commands.md`  | 改终端命令时 |
 | 设置项规格                   | `docs/product/features/settings.md`  | 改设置时     |
 
 ### 设计文档（怎么做） 拒绝废话，描述清楚怎么做，复杂情况要描述为什么这么做
@@ -101,6 +102,7 @@ quick/
 | 全局约定   | `docs/design/features/global.md`    |
 | 启动器     | `docs/design/features/launcher.md`  |
 | 剪贴板历史 | `docs/design/features/clipboard.md` |
+| 终端命令   | `docs/design/features/commands.md`  |
 | 设置项     | `docs/design/features/settings.md`  |
 
 改某个功能时，先读对应的产品文档，再读同名的功能设计文档；跨功能的架构/数据库/IPC 按上表取。

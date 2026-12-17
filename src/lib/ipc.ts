@@ -24,6 +24,14 @@ export interface ScreenshotPayload {
   height: number;
 }
 
+/** 贴图窗口拉取的图像数据（对应 Rust `PinPayload`） */
+export interface PinPayload {
+  pin_id: number;
+  png_base64: string;
+  width: number;
+  height: number;
+}
+
 /** 后端错误结构 */
 interface AppError {
   code: string;
@@ -42,6 +50,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   'screenshot.unsupported': '当前桌面环境不支持截图，请切换到 X11 会话或使用系统截图工具',
   'screenshot.too_large': '截图数据过大，无法处理',
   'screenshot.save_failed': '保存截图失败',
+  'pin.create_failed': '贴图失败，请重试',
   'storage.error': '数据库操作失败',
   'settings.invalid': '设置值不合法',
   'launcher.launch_failed': '无法打开该应用，请确认它仍然安装',
@@ -63,6 +72,14 @@ function handleError(err: unknown, command?: string): never {
     // 热键探测失败：后端已给出可操作的中文原因，直接展示
     if (
       appError.code === 'hotkey.probe_failed' &&
+      typeof appError.message === 'string' &&
+      appError.message
+    ) {
+      throw new Error(appError.message);
+    }
+    // 设置校验失败：展示具体字段原因（如命令名称重复），而不是泛化提示
+    if (
+      appError.code === 'settings.invalid' &&
       typeof appError.message === 'string' &&
       appError.message
     ) {
@@ -231,6 +248,30 @@ export const ipc = {
     return invokeWrapper<void>('screenshot_set_modal', { active });
   },
 
+  /** 把裁剪框（相对截图画面、物理像素）贴到桌面；返回 pin_id */
+  async pinCreate(
+    shotId: number,
+    pngBase64: string,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ): Promise<number> {
+    return invokeWrapper<number>('pin_create', { shotId, pngBase64, x, y, width, height });
+  },
+
+  async pinPayload(pinId: number): Promise<PinPayload | null> {
+    return invokeWrapper<PinPayload | null>('pin_payload', { pinId });
+  },
+
+  async pinReady(pinId: number): Promise<void> {
+    return invokeWrapper<void>('pin_ready', { pinId });
+  },
+
+  async pinClose(pinId: number): Promise<void> {
+    return invokeWrapper<void>('pin_close', { pinId });
+  },
+
   async settingsGet(): Promise<Settings> {
     return invokeWrapper<Settings>('settings_get');
   },
@@ -257,5 +298,10 @@ export const ipc = {
 
   async convertCopy(value: string): Promise<void> {
     return invokeWrapper<void>('convert_copy', { value });
+  },
+
+  /** 上报当前高亮转换结果，供 Alt+Q 链式转换 */
+  async convertSelection(value: string | null): Promise<void> {
+    return invokeWrapper<void>('convert_selection', { value });
   },
 };

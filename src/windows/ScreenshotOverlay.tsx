@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { ipc } from '../lib/ipc';
 import type { ScreenshotPayload } from '../lib/ipc';
 import {
   MIN_SELECTION_SIZE,
+  defaultFileName,
   moveSelection,
   normalizeSelection,
   pointInRect,
@@ -13,6 +15,7 @@ import {
   toolbarPosition,
 } from '../lib/screenshot';
 import type { Point, Rect, ResizeHandle, Size } from '../lib/screenshot';
+import type { CropRect } from '../lib/screenshot';
 
 type Tool = 'select' | 'rect' | 'ellipse' | 'arrow' | 'pen' | 'text' | 'mosaic';
 
@@ -50,6 +53,8 @@ const COLORS = [
 const WIDTHS = [2, 4, 6];
 const MOSAIC_BLOCK = 12;
 const TEXT_FONT_SIZE = 16;
+/** 撤销栈上限（与产品文档一致） */
+const MAX_UNDO = 50;
 
 const TOOLS: Array<{ id: Tool; label: string; title: string }> = [
   { id: 'select', label: '↖', title: '选择 (V)' },
@@ -103,25 +108,10 @@ function renderShapes(
   ctx: CanvasRenderingContext2D,
   shapes: Shape[],
   draft: Shape | null,
-  img: HTMLImageElement | null,
-  viewport: Size,
+  getMosaicSource: () => HTMLCanvasElement | null,
 ) {
   const all = draft ? [...shapes, draft] : shapes;
   if (all.length === 0) return;
-
-  let mosaicSource: HTMLCanvasElement | null = null;
-  const getMosaicSource = () => {
-    if (mosaicSource || !img) return mosaicSource;
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.ceil(viewport.width / MOSAIC_BLOCK));
-    canvas.height = Math.max(1, Math.ceil(viewport.height / MOSAIC_BLOCK));
-    const mctx = canvas.getContext('2d');
-    if (mctx) {
-      mctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      mosaicSource = canvas;
-    }
-    return mosaicSource;
-  };
 
   for (const shape of all) {
     ctx.strokeStyle = shape.color;
@@ -250,6 +240,12 @@ function updateDraftShape(draft: Shape, start: Point, point: Point, viewport: Si
   }
 }
 
+/** 追加标注并裁剪撤销栈上限 */
+function withShape(list: Shape[], shape: Shape): Shape[] {
+  const next = [...list, shape];
+  return next.length > MAX_UNDO ? next.slice(next.length - MAX_UNDO) : next;
+}
+
 function isMeaningfulShape(shape: Shape): boolean {
   switch (shape.kind) {
     case 'rect':
@@ -284,6 +280,7 @@ export function ScreenshotOverlay() {
   const [draft, setDraft] = useState<Shape | null>(null);
   const [textDraft, setTextDraft] = useState<{ x: number; y: number; value: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [viewport, setViewport] = useState<Size>(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
@@ -298,6 +295,8 @@ export function ScreenshotOverlay() {
   const selectionRef = useRef<Rect | null>(null);
   const shotRef = useRef<ScreenshotPayload | null>(null);
   const busyRef = useRef(false);
+  // 马赛克缩小图按「截图 + 视口尺寸」缓存，涂抹时不再每帧重算
+  const mosaicCacheRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
 
   useEffect(() => {
     shapesRef.current = shapes;
@@ -311,6 +310,52 @@ export function ScreenshotOverlay() {
   useEffect(() => {
     busyRef.current = busy;
   }, [busy]);
+
+  /** 马赛克底图：整图缩到 1/块大小，按截图与视口缓存 */
+  const getMosaicSource = useCallback((): HTMLCanvasElement | null => {
+    const img = imgRef.current;
+    if (!img) return null;
+    const key = `${src}|${Math.round(viewport.width)}x${Math.round(viewport.height)}`;
+    if (mosaicCacheRef.current?.key === key) return mosaicCacheRef.current.canvas;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.ceil(viewport.width / MOSAIC_BLOCK));
+    canvas.height = Math.max(1, Math.ceil(viewport.height / MOSAIC_BLOCK));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    mosaicCacheRef.current = { key, canvas };
+    return canvas;
+  }, [src, viewport.width, viewport.height]);
+
+  const busyTimerRef = useRef<number | null>(null);
+
+  // 任何 IPC 卡住都不该让截图窗口失去 Esc：超时兜底解除 busy
+  const beginBusy = useCallback(() => {
+    if (busyTimerRef.current !== null) window.clearTimeout(busyTimerRef.current);
+    busyRef.current = true;
+    setBusy(true);
+    busyTimerRef.current = window.setTimeout(() => {
+      busyTimerRef.current = null;
+      busyRef.current = false;
+      setBusy(false);
+    }, 30000);
+  }, []);
+
+  const endBusy = useCallback(() => {
+    if (busyTimerRef.current !== null) {
+      window.clearTimeout(busyTimerRef.current);
+      busyTimerRef.current = null;
+    }
+    busyRef.current = false;
+    setBusy(false);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (busyTimerRef.current !== null) window.clearTimeout(busyTimerRef.current);
+    },
+    [],
+  );
 
   const setDraftShape = useCallback((next: Shape | null) => {
     draftRef.current = next;
@@ -401,9 +446,9 @@ export function ScreenshotOverlay() {
     ctx.beginPath();
     ctx.rect(current.x, current.y, current.width, current.height);
     ctx.clip();
-    renderShapes(ctx, shapes, draft, imgRef.current, viewport);
+    renderShapes(ctx, shapes, draft, getMosaicSource);
     ctx.restore();
-  }, [shapes, draft, selection, viewport, src]);
+  }, [shapes, draft, selection, viewport, src, getMosaicSource]);
 
   useEffect(() => {
     if (!toast) return;
@@ -412,19 +457,24 @@ export function ScreenshotOverlay() {
   }, [toast]);
 
   const cancel = useCallback(() => {
+    // 复制/保存进行中不改状态：否则会出现「窗口关了但剪贴板已写入」
+    if (busyRef.current) return;
     const id = shotIdRef.current;
     if (!id) return;
     ipc.screenshotCancel(id).catch((reason) => setToast(errorMessage(reason)));
   }, []);
 
-  const exportPng = useCallback((): string | null => {
+  const exportPng = useCallback((): { png: string; crop: CropRect } | null => {
     const currentShot = shotRef.current;
     const currentSelection = selectionRef.current;
     const img = imgRef.current;
     if (!currentShot || !currentSelection || !img) return null;
 
-    const scaleX = currentShot.width / viewport.width;
-    const scaleY = currentShot.height / viewport.height;
+    // 用实际渲染尺寸换算，而不是 viewport state：后者可能比布局慢一帧
+    const renderWidth = img.clientWidth > 0 ? img.clientWidth : viewport.width;
+    const renderHeight = img.clientHeight > 0 ? img.clientHeight : viewport.height;
+    const scaleX = currentShot.width / renderWidth;
+    const scaleY = currentShot.height / renderHeight;
     const crop = toCropRect(currentSelection, scaleX, scaleY, {
       width: currentShot.width,
       height: currentShot.height,
@@ -451,30 +501,85 @@ export function ScreenshotOverlay() {
     ctx.save();
     ctx.translate(-crop.x, -crop.y);
     ctx.scale(scaleX, scaleY);
-    renderShapes(ctx, shapesRef.current, null, img, viewport);
+    renderShapes(ctx, shapesRef.current, null, getMosaicSource);
     ctx.restore();
 
     const dataUrl = canvas.toDataURL('image/png');
-    return dataUrl.split(',')[1] ?? null;
-  }, [viewport]);
+    const png = dataUrl.split(',')[1];
+    return png ? { png, crop } : null;
+  }, [viewport, getMosaicSource]);
 
   const copy = useCallback(async () => {
     if (busyRef.current) return;
     const id = shotIdRef.current;
-    const png = exportPng();
-    if (!id || !png) {
+    const exported = exportPng();
+    if (!id || !exported) {
       setToast('请先框选区域');
       return;
     }
-    setBusy(true);
+    beginBusy();
     try {
-      await ipc.screenshotCopy(id, png);
+      await ipc.screenshotCopy(id, exported.png);
     } catch (reason) {
       setToast(errorMessage(reason));
     } finally {
-      setBusy(false);
+      endBusy();
     }
-  }, [exportPng]);
+  }, [beginBusy, endBusy, exportPng]);
+
+  const save = useCallback(async () => {
+    if (busyRef.current) return;
+    const id = shotIdRef.current;
+    const exported = exportPng();
+    if (!id || !exported) {
+      setToast('请先框选区域');
+      return;
+    }
+    beginBusy();
+    // 原生存档对话框不是置顶窗口：暂停失焦取消，并让后端临时取消截图窗口置顶
+    await ipc.screenshotSetModal(true).catch(() => undefined);
+    let saved = false;
+    try {
+      const picked = await saveDialog({
+        defaultPath: defaultFileName(new Date()),
+        filters: [{ name: 'PNG 图片', extensions: ['png'] }],
+      });
+      if (picked) {
+        const target = /\.[^./\\]+$/.test(picked) ? picked : `${picked}.png`;
+        await ipc.screenshotSave(id, exported.png, target);
+        // 成功后截图窗口已由后端关闭，不再恢复对话框模式
+        saved = true;
+      }
+    } catch (reason) {
+      setToast(errorMessage(reason));
+    } finally {
+      if (!saved) {
+        await ipc.screenshotSetModal(false).catch(() => undefined);
+      }
+      endBusy();
+    }
+  }, [beginBusy, endBusy, exportPng]);
+
+  /** 把当前选区贴到桌面：建贴图窗口后关闭截图窗口 */
+  const pin = useCallback(async () => {
+    if (busyRef.current) return;
+    const id = shotIdRef.current;
+    const exported = exportPng();
+    if (!id || !exported) {
+      setToast('请先框选区域');
+      return;
+    }
+    beginBusy();
+    try {
+      const { x, y, width, height } = exported.crop;
+      await ipc.pinCreate(id, exported.png, x, y, width, height);
+      await ipc.screenshotCancel(id);
+    } catch (reason) {
+      setToast(errorMessage(reason));
+    } finally {
+      endBusy();
+    }
+  }, [beginBusy, endBusy, exportPng]);
 
   const undo = useCallback(() => {
     const current = shapesRef.current;
@@ -484,13 +589,13 @@ export function ScreenshotOverlay() {
     const next = current.slice(0, -1);
     shapesRef.current = next;
     setShapes(next);
-    setRedoStack((stack) => [...stack, last]);
+    setRedoStack((stack) => [...stack, last].slice(-MAX_UNDO));
   }, []);
 
   const redo = useCallback(() => {
     const last = redoStack[redoStack.length - 1];
     if (!last) return;
-    const nextShapes = [...shapesRef.current, last];
+    const nextShapes = withShape(shapesRef.current, last);
     shapesRef.current = nextShapes;
     setShapes(nextShapes);
     setRedoStack(redoStack.slice(0, -1));
@@ -511,7 +616,7 @@ export function ScreenshotOverlay() {
         width: stroke,
         fontSize: TEXT_FONT_SIZE,
       };
-      const next = [...shapesRef.current, shape];
+      const next = withShape(shapesRef.current, shape);
       shapesRef.current = next;
       setShapes(next);
       setRedoStack([]);
@@ -536,6 +641,11 @@ export function ScreenshotOverlay() {
         void copy();
         return;
       }
+      if (mod && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        void save();
+        return;
+      }
       if (mod && event.key.toLowerCase() === 'z') {
         event.preventDefault();
         if (event.shiftKey) redo();
@@ -555,7 +665,7 @@ export function ScreenshotOverlay() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [cancel, copy, redo, undo, textDraft]);
+  }, [cancel, copy, redo, save, undo, textDraft]);
 
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -579,6 +689,7 @@ export function ScreenshotOverlay() {
         dragRef.current = { kind: 'new', start: point };
       }
       event.currentTarget.setPointerCapture(event.pointerId);
+      setDragging(true);
       return;
     }
 
@@ -593,6 +704,7 @@ export function ScreenshotOverlay() {
     if (!shape) return;
     dragRef.current = { kind: 'shape', start: point };
     setDraftShape(shape);
+    setDragging(true);
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
@@ -633,6 +745,7 @@ export function ScreenshotOverlay() {
   const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     dragRef.current = null;
+    setDragging(false);
     if (!drag) return;
 
     if (drag.kind === 'new') {
@@ -654,7 +767,7 @@ export function ScreenshotOverlay() {
     if (drag.kind === 'shape') {
       const shape = draftRef.current;
       if (shape && isMeaningfulShape(shape)) {
-        const next = [...shapesRef.current, shape];
+        const next = withShape(shapesRef.current, shape);
         shapesRef.current = next;
         setShapes(next);
         setRedoStack([]);
@@ -674,14 +787,21 @@ export function ScreenshotOverlay() {
       handle,
     };
     event.currentTarget.setPointerCapture(event.pointerId);
+    setDragging(true);
+  };
+
+  const onPointerCancel = () => {
+    dragRef.current = null;
+    setDraftShape(null);
+    setDragging(false);
   };
 
   const locked = shapes.length > 0 || textDraft !== null;
   const toolbar = selection
     ? toolbarPosition(selection, viewport, { width: 620, height: 84 })
     : null;
-  const scaleX = shot ? shot.width / viewport.width : 1;
-  const scaleY = shot ? shot.height / viewport.height : 1;
+  const scaleX = shot ? shot.width / (imgRef.current?.clientWidth || viewport.width) : 1;
+  const scaleY = shot ? shot.height / (imgRef.current?.clientHeight || viewport.height) : 1;
 
   return (
     <div
@@ -690,8 +810,13 @@ export function ScreenshotOverlay() {
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
+      onPointerCancel={onPointerCancel}
+      onDoubleClick={() => {
+        if (selectionRef.current && !textDraft) void copy();
+      }}
       onContextMenu={(event) => {
         event.preventDefault();
+        if (busyRef.current) return;
         if (textDraft) setTextDraft(null);
         else cancel();
       }}
@@ -737,7 +862,7 @@ export function ScreenshotOverlay() {
 
       <canvas ref={canvasRef} className="pointer-events-none absolute inset-0" style={{ width: viewport.width, height: viewport.height }} />
 
-      {selection && !locked
+      {selection && !locked && !dragging
         ? HANDLES.map((handle) => (
             <div
               key={handle.id}
@@ -774,7 +899,7 @@ export function ScreenshotOverlay() {
         />
       ) : null}
 
-      {selection && toolbar ? (
+      {selection && toolbar && !dragging ? (
         <div
           className="absolute z-20 flex w-[620px] flex-col rounded-md border border-[var(--border)] bg-[var(--surface)]/95 text-[var(--text)] shadow-lg backdrop-blur"
           style={{ left: toolbar.x, top: toolbar.y }}
@@ -807,9 +932,25 @@ export function ScreenshotOverlay() {
             <span className="mx-1 h-5 w-px bg-[var(--border)]" />
             <button
               type="button"
+              onClick={() => void pin()}
+              disabled={busy}
+              className="ml-auto rounded-sm border border-[var(--border)] px-3 py-1 text-xs hover:bg-[var(--surface-active)] disabled:opacity-50"
+            >
+              贴图
+            </button>
+            <button
+              type="button"
+              onClick={() => void save()}
+              disabled={busy}
+              className="rounded-sm border border-[var(--border)] px-3 py-1 text-xs hover:bg-[var(--surface-active)] disabled:opacity-50"
+            >
+              保存
+            </button>
+            <button
+              type="button"
               onClick={() => void copy()}
               disabled={busy}
-              className="ml-auto rounded-sm bg-[var(--accent)] px-3 py-1 text-xs text-white disabled:opacity-50"
+              className="rounded-sm bg-[var(--accent)] px-3 py-1 text-xs text-white disabled:opacity-50"
             >
               复制
             </button>
@@ -856,7 +997,7 @@ export function ScreenshotOverlay() {
               ))}
             </div>
             <span className="ml-auto text-[11px] text-[var(--text-muted)]">
-              Enter 复制 · Esc 取消 · 右键取消
+              Enter 复制 · Ctrl+S 保存 · Esc 取消
             </span>
           </div>
         </div>

@@ -24,7 +24,7 @@
 窗口比面板四周各大 28px（`window_geometry_for_panel` 统一换算），透明留白用于绘制面板阴影（CSS 变量 `--overlay-shadow`，圆角 8px），否则 `box-shadow` 会被窗口边缘裁切。前端 `.qw-root` 的 padding 必须与 `OVERLAY_SHADOW_PADDING` 保持一致；点击留白区域等同点击面板外，触发 `overlay_hide` 关闭。宽屏/窄屏夹取仍按面板尺寸计算，留白只做透明外扩，不影响居中与 20% 偏移。
 `qw-preview` 随浮层缩窄，在工作区不足 480px 时隐藏预览并让筛选项可横向滚动，保证剪贴板列表可操作。
 
-- `Showing` 和 `Shown` 都允许同键关闭并恢复原前台焦点，也允许切换模式。两种操作均跳过划词。
+- `Showing` 和 `Shown` 都允许同键关闭并恢复原前台焦点，也允许切换模式。两种操作均跳过划词。转换是例外：`Alt+Q` 走 `restart_from_hotkey`，内容级重开而不是关闭。
 - 只有从 `Hidden` 打开时才读取选区并记录外部前台窗口。窗口显示后发送 `overlay://shown` 和适用的预填事件。
 - 窗口状态由内部 `Mutex` 串行化。版本号用于拒绝已经过期的划词结果、淡入和失焦检查。原生隐藏与焦点恢复结束前保持 `Hiding`。
 - 入场/退场动效：面板挂载时播放 CSS `qw-overlay-in`（120ms 淡入 + scale 0.985→1，缓出无回弹）；收到 `overlay://hidden` 后 App 给 `.qw-root` 加 `--closing` 播放 `qw-overlay-out`（90ms），90ms 后再卸载面板。后端只在 `HideReason::UserCommand`（Esc / 命令关闭）时延时 `OVERLAY_HIDE_ANIMATION_MS = 90` 再隐藏窗口——原先的 80ms 空等就是留给淡出的；热键切换和粘贴/启动路径仍即时隐藏，保证连按切换与焦点恢复不被拖慢。`prefers-reduced-motion: reduce` 时前端不做位移缩放，关闭立即消失。每次 `overlay://shown` 递增 `showCycle` 作为面板 key，快速重开也会重播入场动画。

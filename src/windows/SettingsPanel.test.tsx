@@ -4,6 +4,10 @@ import { SettingsPanel } from './SettingsPanel';
 import { ipc } from '../lib/ipc';
 import type { Settings } from '../lib/clipboard';
 
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(() => Promise.resolve(() => undefined)),
+}));
+
 vi.mock('../lib/ipc', () => ({
   ipc: {
     settingsGet: vi.fn(),
@@ -45,6 +49,7 @@ const settings: Settings = {
   ],
   selection_copy_fallback: true,
   json_detail_close_on_blur: true,
+  custom_commands: [],
 };
 
 describe('设置窗口常规页', () => {
@@ -82,6 +87,45 @@ describe('设置窗口常规页', () => {
     expect(ipc.settingsUpdate).toHaveBeenCalledWith(
       expect.objectContaining({ selection_copy_fallback: false }),
     );
+  });
+});
+
+describe('设置窗口命令页', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(ipc.settingsGet).mockResolvedValue(settings);
+  });
+
+  it('添加终端命令时保存名称与模板', async () => {
+    const added = {
+      name: 'g c',
+      template: 'git add . && git commit -m "${1:-feat}"',
+    };
+    vi.mocked(ipc.settingsUpdate).mockResolvedValue({
+      ...settings,
+      custom_commands: [added],
+    });
+
+    render(<SettingsPanel />);
+    await waitFor(() => expect(screen.getByText('常规')).toBeDefined());
+
+    fireEvent.click(screen.getByText('命令'));
+    await waitFor(() => expect(screen.getByText('终端命令')).toBeDefined());
+
+    fireEvent.change(screen.getByPlaceholderText('名称，如 g c'), {
+      target: { value: ' g  c ' },
+    });
+    fireEvent.change(
+      screen.getByPlaceholderText('执行内容，如 git add . && git commit -m "${1:-feat}"'),
+      { target: { value: 'git add . && git commit -m "${1:-feat}"' } },
+    );
+    fireEvent.click(screen.getByRole('button', { name: '添加命令' }));
+
+    await waitFor(() => {
+      expect(ipc.settingsUpdate).toHaveBeenCalledWith({
+        custom_commands: [added],
+      });
+    });
   });
 });
 

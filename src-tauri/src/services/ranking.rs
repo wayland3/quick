@@ -112,6 +112,7 @@ pub fn frecency(use_count: i64, last_used_at: i64, now_ms: i64) -> f64 {
 pub fn source_weight(source: &str) -> f64 {
     match source {
         "start_menu" => 1.0,
+        "desktop" => 0.95,
         "app_paths" => 0.95,
         "uwp" => 0.9,
         "builtin" => 1.05,
@@ -288,6 +289,20 @@ mod tests {
         ];
         let items = rank_apps("same", &rows, &HashMap::new(), now, 12);
         assert_eq!(items[0].key, "a.exe");
+    }
+
+    #[test]
+    fn 来源权重开始菜单高于桌面与uwp() {
+        let now = 1_000_000_000_000i64;
+        let rows = vec![
+            row("desktop.exe", "Same", "desktop"),
+            row("start.exe", "Same", "start_menu"),
+            row("aumid!app", "Same", "uwp"),
+        ];
+        let items = rank_apps("same", &rows, &HashMap::new(), now, 12);
+        assert_eq!(items[0].key, "start.exe");
+        assert_eq!(items[1].key, "desktop.exe");
+        assert_eq!(items[2].key, "aumid!app");
     }
 
     #[test]

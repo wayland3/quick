@@ -34,7 +34,7 @@
 
 ## 3. 窗口与模式
 
-一个浮层窗口（`overlay`）+ 一个设置窗口（`settings`）+ 按需创建的 JSON 详情窗口（`json-detail`）与截图窗口（`screenshot`）。
+一个浮层窗口（`overlay`）+ 一个设置窗口（`settings`）+ 按需创建的 JSON 详情窗口（`json-detail`）、截图窗口（`screenshot`）与贴图窗口（`pin-<id>`）。
 
 浮层通过 `mode` 状态切换内容：
 
@@ -47,6 +47,8 @@
 浮层窗口属性：`decorations=false`、`transparent=true`、`alwaysOnTop=true`、`skipTaskbar=true`、`visible=false`、`resizable=false`。
 
 截图窗口独立于浮层状态机：全屏覆盖鼠标所在显示器（X11 覆盖整个 X screen），背景是冻结画面，不参与浮层的 mode 切换与失焦隐藏。详见 `docs/design/features/screenshot.md`。
+
+贴图窗口是截图选区的独立置顶窗口（`pin-<id>`），不参与浮层状态机；每张一个 WebView，始终置顶、不进任务栏。截图期间全部隐藏、结束后恢复，详见 `docs/design/features/pin.md`。
 
 ## 4. 错误模型
 
@@ -65,4 +67,5 @@
 | 剪贴板 | `docs/design/features/clipboard.md` |
 | 设置 | `docs/design/features/settings.md` |
 | 快速转换 | `docs/design/features/convert.md` |
+| 终端命令 | `docs/design/features/commands.md` |
 | 截图 | `docs/design/features/screenshot.md` |

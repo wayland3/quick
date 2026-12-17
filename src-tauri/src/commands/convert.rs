@@ -2,6 +2,7 @@
 
 use crate::error::AppError;
 use crate::models::{ConvertGroup, ConvertItem, ConvertQueryResult, Settings};
+use crate::services::convert_session::ConvertSession;
 use crate::services::settings_cache::SettingsCache;
 use crate::services::storage::DbPath;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
@@ -27,6 +28,9 @@ pub async fn convert_query(
         return Err(AppError::Internal("输入内容过长（超过 1MB）".to_string()));
     }
 
+    // 记录最近输入：热键重启时若没有高亮结果，用它保留用户输入
+    app.state::<ConvertSession>().set_query(&input);
+
     // 2. 读取设置（内存缓存；仅首次回源数据库）
     let path = db_path(&app)?;
     let cache = app.state::<SettingsCache>().inner().clone();
@@ -47,6 +51,16 @@ pub async fn convert_copy(_app: tauri::AppHandle, value: String) -> Result<(), A
     crate::platform::clipboard::write_clipboard_content(
         &crate::platform::clipboard::ClipboardContent::Text(value),
     )?;
+    Ok(())
+}
+
+/// 前端上报当前高亮结果，供 Alt+Q 链式转换使用
+#[tauri::command]
+pub async fn convert_selection(
+    app: tauri::AppHandle,
+    value: Option<String>,
+) -> Result<(), AppError> {
+    app.state::<ConvertSession>().set_selection(value);
     Ok(())
 }
 

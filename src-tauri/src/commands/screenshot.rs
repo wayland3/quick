@@ -5,7 +5,7 @@
 use crate::error::AppError;
 use crate::models::ScreenshotPayload;
 use crate::platform::clipboard::{ClipboardContent, ImageFormat};
-use crate::services::screenshot::{decode_png_base64, ScreenshotManager};
+use crate::services::screenshot::{decode_png_base64, ScreenshotManager, WINDOW_LABEL};
 use std::path::PathBuf;
 use tauri::Manager;
 
@@ -45,6 +45,13 @@ pub async fn screenshot_copy(
     .await
     .map_err(|error| AppError::Internal(format!("clipboard task failed: {}", error)))??;
 
+    if !manager.contains(shot_id) {
+        log::warn!(
+            "screenshot_copy: shot {} cancelled during clipboard write",
+            shot_id
+        );
+        return Ok(());
+    }
     manager.finish(&app, shot_id)
 }
 
@@ -83,6 +90,13 @@ pub async fn screenshot_save(
     .await
     .map_err(|error| AppError::Internal(format!("save task failed: {}", error)))??;
 
+    if !manager.contains(shot_id) {
+        log::warn!(
+            "screenshot_save: shot {} cancelled during file write",
+            shot_id
+        );
+        return Ok(());
+    }
     manager.finish(&app, shot_id)
 }
 
@@ -92,8 +106,23 @@ pub async fn screenshot_cancel(app: tauri::AppHandle, shot_id: u64) -> Result<()
 }
 
 /// 保存对话框打开期间暂停失焦取消
+///
+/// 原生存档对话框不是 topmost；截图窗口是全屏 `always_on_top`，会把对话框
+/// 盖在后面并把它变成「看不见的模态」。所以打开对话框时临时取消置顶，
+/// 关闭后再恢复并把焦点还给截图窗口。
 #[tauri::command]
 pub async fn screenshot_set_modal(app: tauri::AppHandle, active: bool) -> Result<(), AppError> {
     app.state::<ScreenshotManager>().set_modal(active);
+    if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+        if let Err(error) = window.set_always_on_top(!active) {
+            log::warn!("screenshot_set_modal: set_always_on_top failed: {}", error);
+        }
+        if !active {
+            if let Err(error) = window.set_focus() {
+                log::warn!("screenshot_set_modal: restore focus failed: {}", error);
+            }
+        }
+    }
+    log::info!("screenshot: dialog mode={}", active);
     Ok(())
 }

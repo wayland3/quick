@@ -9,6 +9,7 @@ import type { ConvertPanelRef } from './windows/ConvertPanel';
 import { SettingsPanel } from './windows/SettingsPanel';
 import { JsonDetailPanel } from './windows/JsonDetailPanel';
 import { ScreenshotOverlay } from './windows/ScreenshotOverlay';
+import { PinWindow } from './windows/PinWindow';
 import { applyTheme } from './lib/theme';
 import type { Theme } from './lib/theme';
 
@@ -28,6 +29,7 @@ function App() {
   const [isSettingsWindow] = useState(() => getCurrentWindow().label === 'settings');
   const [isJsonDetailWindow] = useState(() => getCurrentWindow().label === 'json-detail');
   const [isScreenshotWindow] = useState(() => getCurrentWindow().label === 'screenshot');
+  const [isPinWindow] = useState(() => getCurrentWindow().label.startsWith('pin-'));
   const convertPanelRef = useRef<ConvertPanelRef>(null);
   const exitTimerRef = useRef<number | null>(null);
 
@@ -46,7 +48,7 @@ function App() {
     // 浮层相关监听只在 overlay 窗口注册。
     // 后端 `app.emit` 会广播到所有窗口，设置窗口若也注册这些监听，
     // 会误调 `overlay_show` 导致设置窗口被当作浮层显示。
-    if (!isSettingsWindow && !isJsonDetailWindow && !isScreenshotWindow) {
+    if (!isSettingsWindow && !isJsonDetailWindow && !isScreenshotWindow && !isPinWindow) {
       // 监听 overlay://shown 事件（浮层显示后）
       const unlistenShown = listen<string>('overlay://shown', (event) => {
         if (exitTimerRef.current !== null) {
@@ -191,7 +193,12 @@ function App() {
       unlistenHotkeyFailed.then(f => f());
       unlistenSettingsChanged.then(f => f());
     };
-  }, [isSettingsWindow, isJsonDetailWindow, isScreenshotWindow]);
+  }, [isSettingsWindow, isJsonDetailWindow, isScreenshotWindow, isPinWindow]);
+
+  // 贴图窗口独立渲染：只有图像、拖动和 Esc
+  if (isPinWindow) {
+    return <PinWindow />;
+  }
 
   // 截图窗口独立渲染：布局铺满显示器，不参与浮层状态机
   if (isScreenshotWindow) {

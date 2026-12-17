@@ -24,7 +24,8 @@ export const ConvertPanel = forwardRef<ConvertPanelRef, ConvertPanelProps>(
     const [query, setQuery] = useState('');
     const [items, setItems] = useState<ConvertItem[]>([]);
     const [selected, setSelected] = useState(0);
-    const [loading, setLoading] = useState(false);
+    // 首帧即视为加载中：否则会在查询返回前闪一下「暂无结果」空态
+    const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
 
     const inputRef = useRef<HTMLInputElement>(null);
@@ -61,7 +62,7 @@ export const ConvertPanel = forwardRef<ConvertPanelRef, ConvertPanelProps>(
       },
     }));
 
-    // 选中项变化时滚动到可见区域，并同步 JSON 详情独立窗口
+    // 选中项变化时滚动到可见区域、上报链式转换值，并同步 JSON 详情独立窗口
     useEffect(() => {
       const node = document.querySelector(`[data-index="${selected}"]`);
       if (node && typeof node.scrollIntoView === 'function') {
@@ -69,6 +70,9 @@ export const ConvertPanel = forwardRef<ConvertPanelRef, ConvertPanelProps>(
       }
 
       const item = items[selected];
+      // 后端 Alt+Q 链式转换要用：当前高亮项的完整值
+      ipc.convertSelection(item?.value ?? null).catch(() => undefined);
+
       const generation = ++detailGenerationRef.current;
       detailTaskRef.current = detailTaskRef.current
         .then(() => {
@@ -79,6 +83,14 @@ export const ConvertPanel = forwardRef<ConvertPanelRef, ConvertPanelProps>(
         })
         .catch(() => undefined);
     }, [selected, items]);
+
+    // 卸载时清空链式缓存；新面板的首次上报会在本次 cleanup 之后执行
+    useEffect(
+      () => () => {
+        ipc.convertSelection(null).catch(() => undefined);
+      },
+      [],
+    );
 
     // 首次打开/预填立即查询；只有用户输入才走 80ms 防抖
     useEffect(() => {
@@ -194,7 +206,7 @@ export const ConvertPanel = forwardRef<ConvertPanelRef, ConvertPanelProps>(
         </header>
 
         <div className="qw-list" role="listbox" aria-label="转换结果">
-          {items.length === 0 && !loading ? (
+          {items.length === 0 && !loading && !error ? (
             <div className="qw-empty">
               <div className="qw-empty-icon" aria-hidden="true">
                 🔄

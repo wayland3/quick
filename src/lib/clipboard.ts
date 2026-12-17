@@ -90,6 +90,16 @@ export interface Settings {
   selection_copy_fallback: boolean;
   /** JSON 详情窗口失焦时自动关闭 */
   json_detail_close_on_blur: boolean;
+  /** 终端命令宏（名称 + sh 模板） */
+  custom_commands: CustomCommand[];
+}
+
+/** 终端命令宏配置 */
+export interface CustomCommand {
+  /** 终端里输入的名称，可含子命令，如 `g c` */
+  name: string;
+  /** 由 POSIX sh 执行的命令模板 */
+  template: string;
 }
 
 /** 搜索引擎配置 */

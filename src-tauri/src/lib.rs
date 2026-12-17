@@ -1,10 +1,12 @@
 // 骨架阶段允许未使用代码，后续任务会逐步接入
 #![allow(dead_code)]
 
+pub mod cli;
+pub mod command_macros;
 mod commands;
 mod error;
 mod models;
-mod platform;
+pub mod platform;
 mod services;
 
 use services::hotkey::{HotkeyAction, HotkeyManager, SettingsHotkey};
@@ -44,6 +46,7 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_log::Builder::new()
                 .target(tauri_plugin_log::Target::new(
@@ -90,6 +93,10 @@ pub fn run() {
             commands::screenshot::screenshot_save,
             commands::screenshot::screenshot_cancel,
             commands::screenshot::screenshot_set_modal,
+            commands::pin::pin_create,
+            commands::pin::pin_payload,
+            commands::pin::pin_ready,
+            commands::pin::pin_close,
             commands::settings::settings_get,
             commands::settings::settings_update,
             commands::settings::settings_reset,
@@ -98,9 +105,12 @@ pub fn run() {
             commands::launcher::launcher_execute,
             commands::convert::convert_query,
             commands::convert::convert_copy,
+            commands::convert::convert_selection,
         ])
         .manage(OverlayManager::new())
         .manage(services::screenshot::ScreenshotManager::new())
+        .manage(services::pin::PinManager::new())
+        .manage(services::convert_session::ConvertSession::new())
         .manage(services::jsondetail::DetailContent::default())
         .manage(services::jsondetail::DetailVisibilityGate::default())
         .manage(services::settings_cache::SettingsCache::new())
@@ -110,6 +120,18 @@ pub fn run() {
         .manage(services::appindex::IndexRebuildLock::default())
         .manage(commands::launcher::LaunchGuard::default())
         .on_window_event(|window, event| {
+            // 贴图窗口：销毁时兜底清理状态（正常关闭由 pin_close 处理）
+            if let Some(id) = services::pin::id_from_label(window.label()) {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    if let Some(manager) =
+                        window.app_handle().try_state::<services::pin::PinManager>()
+                    {
+                        manager.remove(id);
+                    }
+                }
+                return;
+            }
+
             if window.label() == services::screenshot::WINDOW_LABEL {
                 match event {
                     tauri::WindowEvent::Focused(false) => {
@@ -200,6 +222,32 @@ pub fn run() {
             // 热键路径上的查询直接读内存缓存，不再逐次打开 SQLite
             app.state::<services::settings_cache::SettingsCache>()
                 .set(settings.clone());
+
+            // 终端命令宏：启动时对账 CLI、同名入口和用户 PATH。
+            // 失败不阻断启动；用户可在设置页看到保存时的同步错误。
+            let data_dir = db_path.parent().map(std::path::Path::to_path_buf);
+            let mut extra_dirs = Vec::new();
+            if let Ok(resource_dir) = app.path().resource_dir() {
+                extra_dirs.push(resource_dir);
+            }
+            match (
+                data_dir,
+                services::custom_commands::locate_cli_source(&extra_dirs),
+            ) {
+                (Some(data_dir), Some(source)) => {
+                    if let Err(error) = services::custom_commands::reconcile(
+                        &data_dir,
+                        &source,
+                        &settings.custom_commands,
+                    ) {
+                        log::warn!("sync custom commands at startup failed: {}", error);
+                    }
+                }
+                (Some(_), None) => {
+                    log::warn!("quick-cli not found, terminal commands unavailable")
+                }
+                (None, _) => {}
+            }
 
             // 启动热键：按存储设置注册，单个失败回退默认键；不中断启动
             let hotkey_manager = app.state::<HotkeyManager>();

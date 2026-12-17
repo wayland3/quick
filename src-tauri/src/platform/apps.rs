@@ -74,9 +74,10 @@ mod windows_impl {
     /// `KF_FLAG_DEFAULT` 来自该模块（值为 0）
     use windows::Win32::UI::Shell::KF_FLAG_DEFAULT;
     use windows::Win32::UI::Shell::{
-        FOLDERID_AppsFolder, IApplicationActivationManager, IShellFolder, IShellItem2, IShellLinkW,
-        SHCreateItemWithParent, SHGetDesktopFolder, SHGetKnownFolderIDList, ShellExecuteW, AO_NONE,
-        SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SIGDN_NORMALDISPLAY,
+        FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_PublicDesktop,
+        IApplicationActivationManager, IShellFolder, IShellItem2, IShellLinkW,
+        SHCreateItemWithParent, SHGetDesktopFolder, SHGetKnownFolderIDList, SHGetKnownFolderPath,
+        ShellExecuteW, AO_NONE, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SIGDN_NORMALDISPLAY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL,
@@ -135,6 +136,24 @@ mod windows_impl {
                 unsafe { CoUninitialize() };
             }
         }
+    }
+
+    /// 桌面目录：当前用户桌面 + 公共桌面
+    ///
+    /// 用 Known Folder API 而不是拼 `%USERPROFILE%\Desktop`：
+    /// 桌面可能被 OneDrive 重定向，公共桌面也可能被组策略改写。
+    pub fn desktop_dirs() -> Vec<PathBuf> {
+        [&FOLDERID_Desktop, &FOLDERID_PublicDesktop]
+            .into_iter()
+            .filter_map(known_folder_path)
+            .collect()
+    }
+
+    fn known_folder_path(id: &GUID) -> Option<PathBuf> {
+        // SAFETY: rfid 指向公开的 Known Folder GUID；htoken 为空表示当前用户；
+        // 返回的字符串由 COM 分配，交给 take_pwstr 释放。
+        let path = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
+        take_pwstr(path).map(PathBuf::from)
     }
 
     /// 批量解析 `.lnk`，内部初始化 COM
@@ -793,6 +812,17 @@ mod windows_impl {
 
         #[test]
         #[allow(non_snake_case)]
+        fn 桌面目录来自已知文件夹() {
+            let dirs = desktop_dirs();
+            assert!(!dirs.is_empty(), "至少应有当前用户桌面");
+            assert!(
+                dirs.iter().all(|dir| dir.is_absolute()),
+                "桌面目录应为绝对路径"
+            );
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
         fn 启动失败原因按错误码分类() {
             assert_eq!(shell_error_reason(2), "应用不存在或已被移动");
             assert_eq!(shell_error_reason(5), "没有权限打开该应用");
@@ -905,6 +935,14 @@ mod linux_impl {
         }
 
         Ok(scan)
+    }
+
+    /// 桌面目录（XDG 桌面目录，缺失时回退 `~/Desktop`）
+    pub fn desktop_dirs() -> Vec<PathBuf> {
+        dirs::desktop_dir()
+            .or_else(|| dirs::home_dir().map(|home| home.join("Desktop")))
+            .into_iter()
+            .collect()
     }
 
     /// 读取 App Paths（Linux 用 .desktop 文件替代），名称取 `.desktop` 的 `Name`

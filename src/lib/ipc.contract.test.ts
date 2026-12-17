@@ -116,6 +116,7 @@ describe('IPC 契约', () => {
         ],
         selection_copy_fallback: true,
         json_detail_close_on_blur: true,
+        custom_commands: [],
       };
 
       const keys = Object.keys(settings).sort();

@@ -9,6 +9,8 @@
 | 启动器     | 搜索并打开应用                               | `Alt+Space`（macOS: `Option+Space`） |
 | 剪贴板历史 | 文本 / 图片 / 文件列表，搜索、置顶、回车粘贴 | `Alt+V`（macOS: `Option+V`）         |
 | 截图       | 区域选择、标注、复制 / 另存为 PNG            | `Alt+A`                              |
+| 贴图       | 截图后把选区置顶显示在桌面，用于对照         | 截图工具条                           |
+| 终端命令   | 在设置里配置命令名与 sh 模板，终端直接执行   | 终端输入命令名                       |
 | 设置       | 热键录制、保留策略、主题                     | 托盘菜单                             |
 
 ## 技术栈
@@ -94,6 +96,7 @@
 | 启动器功能规格               | `docs/product/features/launcher.md`  |
 | 剪贴板历史功能规格           | `docs/product/features/clipboard.md` |
 | 快速转换功能规格             | `docs/product/features/convert.md`   |
+| 终端命令功能规格             | `docs/product/features/commands.md`  |
 | 设置项规格                   | `docs/product/features/settings.md`  |
 
 ### 设计文档（怎么做）

@@ -11,6 +11,7 @@ vi.mock('../lib/ipc', () => ({
   ipc: {
     convertQuery: vi.fn(),
     convertCopy: vi.fn(),
+    convertSelection: vi.fn(),
     overlayHide: vi.fn(),
     jsonDetailShow: vi.fn(),
     jsonDetailHide: vi.fn(),
@@ -18,6 +19,7 @@ vi.mock('../lib/ipc', () => ({
 }));
 
 const mockConvertQuery = vi.mocked(ipc.convertQuery);
+const mockConvertSelection = vi.mocked(ipc.convertSelection);
 const mockJsonDetailShow = vi.mocked(ipc.jsonDetailShow);
 const mockJsonDetailHide = vi.mocked(ipc.jsonDetailHide);
 
@@ -33,9 +35,11 @@ function jsonResult(value: string) {
 describe('ConvertPanel', () => {
   beforeEach(() => {
     mockConvertQuery.mockReset();
+    mockConvertSelection.mockReset();
     mockJsonDetailShow.mockReset();
     mockJsonDetailHide.mockReset();
     mockConvertQuery.mockResolvedValue({ items: [] });
+    mockConvertSelection.mockResolvedValue(undefined);
     mockJsonDetailShow.mockResolvedValue(undefined);
     mockJsonDetailHide.mockResolvedValue(undefined);
   });
@@ -124,6 +128,43 @@ describe('ConvertPanel', () => {
     expect(mockJsonDetailHide).not.toHaveBeenCalled();
     await act(async () => finishShow());
     await waitFor(() => expect(mockJsonDetailHide).toHaveBeenCalledTimes(1));
+  });
+
+  it('上报当前高亮结果用于链式转换', async () => {
+    mockConvertQuery.mockResolvedValue(jsonResult('{"a":1}'));
+    const { container, unmount } = render(<ConvertPanel />);
+
+    await waitFor(() =>
+      expect(mockConvertSelection).toHaveBeenLastCalledWith('{"a":1}'),
+    );
+
+    fireEvent.keyDown(container.querySelector('.qw-panel') as HTMLElement, {
+      key: 'ArrowDown',
+    });
+    await waitFor(() =>
+      expect(mockConvertSelection).toHaveBeenLastCalledWith(
+        '5d41402abc4b2a76b9719d911017c592',
+      ),
+    );
+
+    unmount();
+    await waitFor(() => expect(mockConvertSelection).toHaveBeenLastCalledWith(null));
+  });
+
+  it('查询未返回前不显示「暂无结果」空态', async () => {
+    let finishQuery: (value: { items: [] }) => void = () => undefined;
+    mockConvertQuery.mockReturnValue(
+      new Promise<{ items: [] }>((resolve) => {
+        finishQuery = resolve;
+      }),
+    );
+    render(<ConvertPanel />);
+
+    expect(screen.queryByText('暂无结果')).toBeNull();
+    expect(screen.getByText('转换中…')).toBeTruthy();
+
+    await act(async () => finishQuery({ items: [] }));
+    await waitFor(() => expect(screen.queryByText('转换中…')).toBeNull());
   });
 
   it('首次挂载立即查询，不等待输入防抖', async () => {

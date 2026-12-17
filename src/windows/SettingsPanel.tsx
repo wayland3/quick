@@ -1,14 +1,24 @@
 import { memo, useCallback, useEffect, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { ipc } from '../lib/ipc';
 import type { HotkeyProbeResult } from '../lib/ipc';
-import type { Settings } from '../lib/clipboard';
+import type { CustomCommand, Settings } from '../lib/clipboard';
 import { HotkeyRecorder } from '../components/HotkeyRecorder';
 
-type SettingsTab = 'general' | 'launcher' | 'hotkeys' | 'clipboard' | 'convert' | 'privacy' | 'about';
+type SettingsTab =
+  | 'general'
+  | 'launcher'
+  | 'commands'
+  | 'hotkeys'
+  | 'clipboard'
+  | 'convert'
+  | 'privacy'
+  | 'about';
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'general', label: '常规' },
   { id: 'launcher', label: '启动器' },
+  { id: 'commands', label: '命令' },
   { id: 'hotkeys', label: '热键' },
   { id: 'clipboard', label: '剪贴板' },
   { id: 'convert', label: '转换' },
@@ -29,6 +39,25 @@ export function SettingsPanel() {
     ipc.settingsGet()
       .then(setSettings)
       .catch((err) => setError(String(err)));
+  }, []);
+
+  // 设置保存后的副作用失败（如终端命令 PATH 未写入）只通过事件上报，
+  // 设置窗口需要自己展示，否则用户只看到保存成功。
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen<{ errors?: string[] }>('settings://changed', (event) => {
+      const errors = event.payload?.errors ?? [];
+      if (errors.length > 0) {
+        setError(errors.join('；'));
+      }
+    })
+      .then((stop) => {
+        unlisten = stop;
+      })
+      .catch(() => undefined);
+    return () => {
+      unlisten?.();
+    };
   }, []);
 
   const updateSetting = async <K extends keyof Settings>(
@@ -99,6 +128,9 @@ export function SettingsPanel() {
         )}
         {activeTab === 'launcher' && (
           <LauncherTab settings={settings} onUpdate={updateSetting} />
+        )}
+        {activeTab === 'commands' && (
+          <CommandsTab settings={settings} onUpdate={updateSetting} />
         )}
         {activeTab === 'hotkeys' && (
           <HotkeysTab settings={settings} onUpdate={updateSetting} />
@@ -338,6 +370,242 @@ function LauncherTab({
             />
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+/** 终端命令宏设置 Tab */
+function CommandsTab({
+  settings,
+  onUpdate,
+}: {
+  settings: Settings;
+  onUpdate: <K extends keyof Settings>(key: K, value: Settings[K]) => void;
+}) {
+  const [name, setName] = useState('');
+  const [template, setTemplate] = useState('');
+  const [editing, setEditing] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const resetForm = () => {
+    setName('');
+    setTemplate('');
+    setEditing(null);
+    setError(null);
+  };
+
+  const validate = (
+    commands: CustomCommand[],
+    draft: CustomCommand,
+  ): string | null => {
+    const trimmedName = draft.name.trim();
+    if (!trimmedName) return '请输入命令名称';
+    if (trimmedName.length > 96) return '命令名称过长';
+
+    const tokens = trimmedName.split(/\s+/);
+    if (tokens.length > 3) return '名称最多包含 3 个词，如 g c';
+    const tokenPattern = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+    if (tokens.some((token) => token.length > 32 || !tokenPattern.test(token))) {
+      return '每个词只能包含字母、数字、_ 或 -，且以字母或数字开头';
+    }
+    if (tokens[0]?.toLowerCase() === 'quick-cli') {
+      return 'quick-cli 是保留名称';
+    }
+
+    const normalized = tokens.join(' ').toLowerCase();
+    const duplicate = commands.some(
+      (command, index) =>
+        index !== editing && command.name.trim().toLowerCase() === normalized,
+    );
+    if (duplicate) return '命令名称重复';
+
+    const firstToken = tokens[0] ?? '';
+    const caseConflict = commands.some((command, index) => {
+      if (index === editing) return false;
+      const otherFirst = command.name.trim().split(/\s+/)[0] ?? '';
+      return (
+        otherFirst.toLowerCase() === firstToken.toLowerCase() &&
+        otherFirst !== firstToken
+      );
+    });
+    if (caseConflict) return '同一入口的命令首词大小写需一致';
+
+    if (!draft.template.trim()) return '请输入要执行的命令';
+    if (draft.template.length > 4096) return '命令内容过长';
+    return null;
+  };
+
+  const save = () => {
+    if (!settings) return;
+    const tokens = name.trim().split(/\s+/);
+    const draft: CustomCommand = {
+      name: tokens.join(' '),
+      template: template.trim(),
+    };
+    const commands = [...settings.custom_commands];
+    const reason = validate(commands, draft);
+    if (reason) {
+      setError(reason);
+      return;
+    }
+
+    if (editing === null) {
+      if (commands.length >= 50) {
+        setError('自定义命令最多 50 条');
+        return;
+      }
+      commands.push(draft);
+    } else {
+      commands[editing] = draft;
+    }
+
+    onUpdate('custom_commands', commands);
+    resetForm();
+  };
+
+  const startEdit = (index: number) => {
+    const command = settings.custom_commands[index];
+    if (!command) return;
+    setEditing(index);
+    setName(command.name);
+    setTemplate(command.template);
+    setError(null);
+  };
+
+  const remove = (index: number) => {
+    onUpdate(
+      'custom_commands',
+      settings.custom_commands.filter((_, itemIndex) => itemIndex !== index),
+    );
+    if (editing === index) resetForm();
+  };
+
+  return (
+    <div className="max-w-[560px]">
+      <h2
+        className="mb-4 text-base text-[var(--text)]"
+        style={{ fontFamily: "'LXGW WenKai', 'Noto Serif SC', serif", letterSpacing: '0.05em' }}
+      >
+        终端命令
+      </h2>
+
+      <p className="mb-6 text-xs leading-5 text-[var(--text-muted)]">
+        配置后，在终端里直接输入名称即可执行，例如输入 <code>g c</code> 执行模板
+        <code>git add . && git commit -m &quot;$&#123;1:-feat&#125;&quot;</code>。
+        模板由 POSIX sh 执行，额外参数通过 <code>$1</code>、<code>$@</code> 传入；
+        子命令按最长名称匹配。修改后需要新开终端（或重新 source 配置）才能使用新入口。
+      </p>
+
+      <div className="space-y-9">
+        <div>
+          <div className="mb-3 flex items-center justify-between">
+            <div className="text-sm font-medium text-[var(--text)]">命令列表</div>
+            <div className="text-xs text-[var(--text-muted)]">
+              {settings.custom_commands.length} / 50
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            {settings.custom_commands.length === 0 && (
+              <div className="rounded-sm border border-dashed border-[var(--border)] px-3 py-4 text-center text-xs text-[var(--text-muted)]">
+                还没有命令。在下方添加名称和执行内容。
+              </div>
+            )}
+            {settings.custom_commands.map((command, index) => (
+              <div
+                key={`${command.name}-${index}`}
+                className="flex items-start justify-between gap-3 rounded-sm border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
+              >
+                <div className="min-w-0">
+                  <div
+                    className="text-sm text-[var(--text)]"
+                    style={{ fontFamily: "'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" }}
+                  >
+                    {command.name}
+                  </div>
+                  <div className="mt-1 break-all text-xs text-[var(--text-muted)]">
+                    {command.template}
+                  </div>
+                </div>
+                <div className="flex flex-none items-center gap-1">
+                  <button
+                    onClick={() => startEdit(index)}
+                    className="rounded px-1.5 py-0.5 text-xs text-[var(--text-muted)] hover:bg-[var(--surface-active)]"
+                    title="编辑"
+                  >
+                    编辑
+                  </button>
+                  <button
+                    onClick={() => remove(index)}
+                    className="rounded px-1.5 py-0.5 text-xs text-[var(--text-muted)] hover:text-[var(--danger)]"
+                    title="删除"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="space-y-2 border-t border-[var(--border)] pt-6">
+          <div className="text-sm font-medium text-[var(--text)]">
+            {editing === null ? '添加命令' : '编辑命令'}
+          </div>
+          <input
+            type="text"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            placeholder="名称，如 g c"
+            maxLength={96}
+            className="w-full rounded-sm border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+          />
+          <textarea
+            value={template}
+            onChange={(event) => setTemplate(event.target.value)}
+            placeholder={'执行内容，如 git add . && git commit -m "${1:-feat}"'}
+            rows={3}
+            maxLength={4096}
+            className="w-full resize-y rounded-sm border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+            style={{ fontFamily: "'JetBrains Mono', 'Cascadia Mono', Consolas, monospace" }}
+          />
+          {error && <div className="text-xs text-[var(--danger)]">{error}</div>}
+          <div className="flex items-center gap-2">
+            <button
+              onClick={save}
+              disabled={!name.trim() || !template.trim()}
+              className="rounded-sm bg-[var(--accent)] px-3 py-1.5 text-sm text-white disabled:opacity-50"
+            >
+              {editing === null ? '添加命令' : '保存修改'}
+            </button>
+            {editing !== null && (
+              <button
+                onClick={resetForm}
+                className="text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
+              >
+                取消
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="border-t border-[var(--border)] pt-6 text-xs leading-5 text-[var(--text-muted)]">
+          <div className="mb-2 text-sm font-medium text-[var(--text)]">示例</div>
+          <div className="space-y-1">
+            <div>
+              <code>g c</code> → <code>{'git add . && git commit -m "${1:-feat}"'}</code>
+            </div>
+            <div>
+              <code>g p</code> →{' '}
+              <code>{'git add . && git commit -m "${1:-feat}" && git push'}</code>
+            </div>
+            <div>
+              <code>g m</code> →{' '}
+              <code>{'git fetch origin "$1" && git merge --no-edit FETCH_HEAD'}</code>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );

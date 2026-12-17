@@ -43,6 +43,15 @@ pub struct ConvertItem {
 
 划词预填：从隐藏状态按热键时读取选区（Linux 显示后异步、Windows 显示前 80ms 预算），读到后发送 `convert://prefill` 事件；过期结果丢弃，不覆盖用户输入。`convert_query` 的设置读内存 `SettingsCache`，不再每次打开数据库。
 
+### 3.1 热键重启（链式转换）
+
+- `Alt+Q` 不走 toggle：`services/hotkey.rs` 为 Convert 单独分支。
+- 已显示（任意模式）时调用 `OverlayManager::restart_from_hotkey`：同模式不隐藏窗口、不重新捕获 `prev_window`；重新定位并发送 `overlay://shown`（App 的 `showCycle` 让 `ConvertPanel` 重新挂载）和 `convert://prefill`；JSON 详情先关闭。
+- 重启预填来自 `services/convert_session.rs`：优先前端上报的高亮结果（`convert_selection`），其次最近一次 `convert_query` 的输入。转换面板关闭或切到其他模式时清空。
+- 可见状态不读系统选区（前台是浮层自己），只有从 `Hidden` 打开才走划词预填。
+- `Hiding`（约 90ms 关闭动画）时热键线程最多等 200ms 再打开，保证「总是打开」。
+- `ConvertPanel` 在选中项变化时上报完整 `item.value`，卸载时上报 `null`；空列表时后端回退到最近输入。
+
 ## 4. 划词读取
 
 与启动器翻译共用 `services::selection::capture_selected_text(&AppHandle)`。
@@ -130,6 +139,8 @@ pub fn convert(input: &str, settings: &Settings) -> ConvertQueryResult
 ### 6.2 ConvertPanel
 
 - 首次挂载与划词预填立即查询；只有用户输入变化走 80ms debounce
+- `loading` 初值为 `true`：热键唤起时首帧属于「查询进行中」，避免在结果返回前渲染「暂无结果」空态
+- 空态渲染条件为 `items.length === 0 && !loading && !error`，查询失败只留页脚错误
 - 方向键导航、Enter 复制并关闭、Ctrl+Enter 仅复制
 - 点击复制但不关闭
 

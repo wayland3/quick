@@ -100,7 +100,7 @@ CREATE TABLE settings (
 );
 "#;
 
-/// v3 schema：应用索引（来源 start_menu / app_paths / uwp / builtin）
+/// v3 schema：应用索引（来源 start_menu / desktop / app_paths / uwp / builtin）
 const SCHEMA_V3: &str = r#"
 CREATE TABLE app_index (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -188,7 +188,7 @@ pub struct AppIndexRow {
     pub args: Option<String>,
     /// win32 / uwp / url / command
     pub kind: String,
-    /// start_menu / app_paths / uwp / builtin
+    /// start_menu / desktop / app_paths / uwp / builtin
     pub source: String,
     /// 图标位置（`path` 或 `path,index`）
     pub icon_path: Option<String>,

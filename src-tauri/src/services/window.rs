@@ -104,11 +104,12 @@ impl OverlayManager {
     }
 
     pub fn show(&self, window: &WebviewWindow, mode: OverlayMode) -> Result<(), AppError> {
-        self.show_inner(window, mode, None, None, true).map(|_| ())
+        self.show_inner(window, mode, None, None, true, false)
+            .map(|_| ())
     }
 
     pub(crate) fn reveal_launcher(&self, window: &WebviewWindow) -> Result<(), AppError> {
-        self.show_inner(window, OverlayMode::Launcher, None, None, false)
+        self.show_inner(window, OverlayMode::Launcher, None, None, false, false)
             .map(|_| ())
     }
 
@@ -139,7 +140,21 @@ impl OverlayManager {
         revision: u64,
         prefill: Option<String>,
     ) -> Result<Option<u64>, AppError> {
-        self.show_inner(window, mode, Some(revision), prefill, true)
+        self.show_inner(window, mode, Some(revision), prefill, true, false)
+    }
+
+    /// 热键重启：已显示时不再 toggle，而是重新显示并预填下一次输入
+    ///
+    /// 用于转换的链式操作：同模式不关闭窗口，重新挂载面板并发送预填；
+    /// 不同模式时等价于一次内容级切换（先换掉旧面板再显示新面板）。
+    pub(crate) fn restart_from_hotkey(
+        &self,
+        window: &WebviewWindow,
+        mode: OverlayMode,
+        revision: u64,
+        prefill: Option<String>,
+    ) -> Result<Option<u64>, AppError> {
+        self.show_inner(window, mode, Some(revision), prefill, false, true)
     }
 
     fn show_inner(
@@ -149,6 +164,7 @@ impl OverlayManager {
         expected_revision: Option<u64>,
         prefill: Option<String>,
         toggle: bool,
+        restart: bool,
     ) -> Result<Option<u64>, AppError> {
         // 截图进行中禁止打开浮层：全屏截图窗口之上叠浮层会导致焦点错乱
         if crate::services::screenshot::is_active(window.app_handle()) {
@@ -174,46 +190,54 @@ impl OverlayManager {
                     .lock()
                     .map_err(|_| AppError::Internal("lock poisoned".into()))?;
                 if *current == Some(mode) {
-                    if !toggle {
+                    if restart {
+                        log::debug!("show: restart same mode");
+                    } else if !toggle {
                         window.set_focus()?;
                         return Ok(None);
+                    } else {
+                        log::debug!("show: same mode, will hide");
+                        drop(state);
+                        drop(current);
+                        self.hide_if_current(
+                            window,
+                            if expected_revision.is_some() {
+                                HideReason::Hotkey
+                            } else {
+                                HideReason::ModeSwitch
+                            },
+                            Some(revision),
+                        )?;
+                        return Ok(None);
                     }
-                    log::debug!("show: same mode, will hide");
-                    drop(state);
-                    drop(current);
-                    self.hide_if_current(
-                        window,
-                        if expected_revision.is_some() {
-                            HideReason::Hotkey
-                        } else {
-                            HideReason::ModeSwitch
-                        },
-                        Some(revision),
-                    )?;
-                    return Ok(None);
+                } else {
+                    log::debug!("show: different mode, will switch");
                 }
-                log::debug!("show: different mode, will switch");
-                // 不同 mode，直接切换（不 capture，浮层已是前台）
             }
             OverlayState::Hiding => {
                 log::debug!("show: waiting for hide and focus restoration");
                 return Ok(None);
             }
             OverlayState::Hidden => {
-                log::debug!("show: state is Hidden, will show normally");
-                // 正常显示：capture 前台窗口
-                let prev = capture_foreground().filter(|prev| prev.pid != std::process::id());
-                log::debug!(
-                    "overlay show: captured_prev={}, elevated={}",
-                    prev.is_some(),
-                    prev.as_ref()
-                        .map(|window| window.is_elevated)
-                        .unwrap_or(false)
-                );
-                *self
-                    .prev_window
-                    .lock()
-                    .map_err(|_| AppError::Internal("lock poisoned".into()))? = prev;
+                if restart {
+                    // 重启只会在已显示状态触发；防御性兜底，不覆盖已有恢复目标
+                    log::debug!("show: restart while hidden, keep prev window");
+                } else {
+                    log::debug!("show: state is Hidden, will show normally");
+                    // 正常显示：capture 前台窗口
+                    let prev = capture_foreground().filter(|prev| prev.pid != std::process::id());
+                    log::debug!(
+                        "overlay show: captured_prev={}, elevated={}",
+                        prev.is_some(),
+                        prev.as_ref()
+                            .map(|window| window.is_elevated)
+                            .unwrap_or(false)
+                    );
+                    *self
+                        .prev_window
+                        .lock()
+                        .map_err(|_| AppError::Internal("lock poisoned".into()))? = prev;
+                }
             }
         }
 
@@ -267,8 +291,17 @@ impl OverlayManager {
         if let (Some(text), Some(event)) = (prefill, prefill_event(mode)) {
             let _ = window.emit(event, text);
         }
-        if mode != OverlayMode::Convert {
+        if mode != OverlayMode::Convert || restart {
             crate::services::jsondetail::hide_detail_window(window.app_handle(), false);
+        }
+        if mode != OverlayMode::Convert {
+            // 切到别的模式：清掉转换链式缓存，避免下次打开拿到旧值
+            if let Some(session) = window
+                .app_handle()
+                .try_state::<crate::services::convert_session::ConvertSession>()
+            {
+                session.clear();
+            }
         }
 
         #[cfg(target_os = "linux")]
@@ -360,6 +393,16 @@ impl OverlayManager {
             }
         } else if !visible {
             return Ok(());
+        }
+
+        if self.get_mode() == Some(OverlayMode::Convert) {
+            // 转换面板关闭：清空链式缓存
+            if let Some(session) = window
+                .app_handle()
+                .try_state::<crate::services::convert_session::ConvertSession>()
+            {
+                session.clear();
+            }
         }
 
         let animate = reason == HideReason::UserCommand && !self.prefers_reduced_motion_reduced();

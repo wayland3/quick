@@ -20,6 +20,27 @@
 
 `png_base64` 是前端 `canvas.toDataURL('image/png')` 去掉 Data URL 前缀后的内容。4K 截图通常 3–11MB，v1 走 JSON IPC；后续可改为自定义协议（显式 CORS）或分块传输。
 
+### 贴图
+
+| 命令 | 入参 | 返回 | 说明 |
+|---|---|---|---|
+| `pin_create` | `shot_id`, `png_base64`, `x`, `y`, `width`, `height` | `pin_id` | 按裁剪框（相对截图画面、物理像素）创建贴图窗口 |
+| `pin_payload` | `pin_id` | `{ pin_id, png_base64, width, height }` | 贴图窗口拉取图像 |
+| `pin_ready` | `pin_id` | - | 首帧就绪：释放后端图像并显示窗口 |
+| `pin_close` | `pin_id` | - | 关闭贴图 |
+
+`pin_create` 校验 `shot_id` 仍有效；后端用该截图记录的显示器矩形把 `x/y` 换算成绝对物理坐标。
+
+### 转换
+
+| 命令 | 入参 | 返回 | 说明 |
+|---|---|---|---|
+| `convert_query` | `input` | `ConvertQueryResult` | 执行转换；同时记录最近输入供链式重开 |
+| `convert_copy` | `value` | - | 写剪贴板 |
+| `convert_selection` | `value`（可为 `null`） | - | 前端上报当前高亮结果，供 `Alt+Q` 链式转换 |
+
+`Alt+Q` 的重开走 `OverlayManager::restart_from_hotkey`：不关闭窗口，重新发送 `overlay://shown` + `convert://prefill`，由前端重新挂载面板。详见 `docs/design/features/convert.md`。
+
 ## 事件
 
 - 命名：`domain://event` 格式
@@ -30,3 +51,5 @@
 ## 数据结构
 
 核心结构体定义在 `src-tauri/src/models.rs`，前端类型在 `src/lib/ipc.ts`，二者手工对齐。
+
+`Settings` 新增 `custom_commands: CustomCommand[]`（终端命令宏）。仍走现有 `settings_get` / `settings_update`，不新增 IPC；入口生成与 PATH 同步属于设置保存的后台副作用。

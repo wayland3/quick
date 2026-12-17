@@ -7,6 +7,8 @@ pub mod apps;
 #[cfg(target_os = "windows")]
 pub mod clipboard;
 #[cfg(target_os = "windows")]
+pub mod commands;
+#[cfg(target_os = "windows")]
 pub mod focus;
 #[cfg(target_os = "windows")]
 pub mod imaging;
@@ -23,6 +25,8 @@ pub mod system;
 pub mod apps;
 #[cfg(target_os = "linux")]
 pub mod clipboard;
+#[cfg(target_os = "linux")]
+pub mod commands;
 #[cfg(target_os = "linux")]
 pub mod focus;
 #[cfg(target_os = "linux")]

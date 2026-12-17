@@ -12,7 +12,7 @@
 
 ```
 score = match × (1 + ln(1+use_count) × 0.5^(days_since/14)) × source_weight
-source_weight: start_menu 1.0 | app_paths 0.95 | uwp 0.9 | builtin 1.05
+source_weight: start_menu 1.0 | desktop 0.95 | app_paths 0.95 | uwp 0.9 | builtin 1.05
 ```
 
 匹配档位：完全相等 1.0 / 前缀 0.9 / 词首缩写 0.85 / 子串 0.7 / 模糊 0.4–0.6。别名参与匹配。
@@ -127,9 +127,11 @@ pub search_engines: Vec<SearchEngine>, // 默认 [Google, 百度]，最多 3 条
 
 ## 7. 索引
 
-来源：开始菜单 `.lnk`、注册表 App Paths、UWP `shell:AppsFolder`、内置命令。
+来源：开始菜单 `.lnk`、桌面 `.lnk`（当前用户 + 公共桌面）、注册表 App Paths、UWP `shell:AppsFolder`、内置命令。
 
-合并键是 `target` 小写；同键按来源优先级选显示名，其余名字进 `aliases`。过滤卸载/说明类快捷方式。UWP 只保留 `AUMID` 含 `!` 的条目。
+桌面目录用 Known Folder API（`FOLDERID_Desktop` / `FOLDERID_PublicDesktop`）获取，兼容 OneDrive 重定向，不拼 `%USERPROFILE%\Desktop`。桌面快捷方式用于覆盖下载后未安装的便携程序。
+
+合并键是 `target` 小写；同键按来源优先级（开始菜单 > 桌面 > App Paths > UWP）选显示名，其余名字进 `aliases`。过滤卸载/说明类快捷方式。UWP 只保留 `AUMID` 含 `!` 的条目。
 
 刷新：启动时后台构建一次，之后不轮询；`> rebuild` 手动触发。
 

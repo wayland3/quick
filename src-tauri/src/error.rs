@@ -43,6 +43,9 @@ pub enum AppError {
     #[error("保存截图失败：{0}")]
     ScreenshotSaveFailed(String),
 
+    #[error("贴图失败：{0}")]
+    PinCreateFailed(String),
+
     #[error("{0}")]
     LaunchFailed(String),
 
@@ -86,6 +89,7 @@ impl Serialize for AppError {
             AppError::ScreenshotUnsupported => ("screenshot.unsupported", self.to_string()),
             AppError::ScreenshotTooLarge => ("screenshot.too_large", self.to_string()),
             AppError::ScreenshotSaveFailed(_) => ("screenshot.save_failed", self.to_string()),
+            AppError::PinCreateFailed(_) => ("pin.create_failed", self.to_string()),
             AppError::LaunchFailed(reason) => ("launcher.launch_failed", reason.clone()),
             AppError::Internal(_) => ("internal", self.to_string()),
         };

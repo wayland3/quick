@@ -5,6 +5,7 @@
 
 use crate::error::AppError;
 use crate::models::Settings;
+use crate::services::custom_commands;
 use crate::services::hotkey::{HotkeyAction, HotkeyManager};
 use crate::services::paste::PasteOptions;
 use crate::services::settings_cache::SettingsCache;
@@ -190,7 +191,33 @@ fn apply_side_effects(
         }
     }
 
+    // 终端命令宏：重建入口并确保 bin 目录在 PATH 中
+    if changed.contains(&"custom_commands".to_string()) {
+        if let Err(error) = sync_custom_commands(app, next) {
+            log::warn!("sync custom commands failed: {}", error);
+            report.errors.push(format!("终端命令未完全生效：{}", error));
+        }
+    }
+
     Ok(report)
+}
+
+/// 重建 quick-cli 入口；失败只影响终端命令，不回滚设置保存
+fn sync_custom_commands(app: &tauri::AppHandle, settings: &Settings) -> Result<(), String> {
+    let data_dir = app
+        .try_state::<DbPath>()
+        .and_then(|path| path.as_path().parent().map(PathBuf::from))
+        .or_else(|| ClipboardStorage::default_data_dir().ok())
+        .ok_or_else(|| "无法定位数据目录".to_string())?;
+
+    let mut extra_dirs = Vec::new();
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        extra_dirs.push(resource_dir);
+    }
+    let source = custom_commands::locate_cli_source(&extra_dirs)
+        .ok_or_else(|| "未找到 quick-cli 可执行文件，请重新安装 Quick".to_string())?;
+
+    custom_commands::reconcile(&data_dir, &source, &settings.custom_commands)
 }
 
 /// 改绑单个热键；true=成功

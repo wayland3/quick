@@ -76,7 +76,9 @@ fn capture_windows(rect: &MonitorRect) -> Result<CapturedImage, AppError> {
     impl Drop for MemDc {
         fn drop(&mut self) {
             // SAFETY: 该 DC 来自 CreateCompatibleDC，由 DeleteDC 释放。
-            unsafe { DeleteDC(self.0) };
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
         }
     }
 
@@ -85,7 +87,9 @@ fn capture_windows(rect: &MonitorRect) -> Result<CapturedImage, AppError> {
         fn drop(&mut self) {
             let raw = self.0;
             // SAFETY: 位图在 SelectedBitmap 之后析构，此时已从 DC 取消选择。
-            unsafe { DeleteObject(HGDIOBJ(raw.0)) };
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(raw.0));
+            }
         }
     }
 
@@ -119,15 +123,17 @@ fn capture_windows(rect: &MonitorRect) -> Result<CapturedImage, AppError> {
     }
     let _mem_dc = MemDc(mem_dc);
 
-    let mut info = BITMAPINFO::default();
-    info.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width,
-        // 负高度 = top-down，避免再翻转行序
-        biHeight: -height,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: windows::Win32::Graphics::Gdi::BI_RGB.0,
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // 负高度 = top-down，避免再翻转行序
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: windows::Win32::Graphics::Gdi::BI_RGB.0,
+            ..Default::default()
+        },
         ..Default::default()
     };
 

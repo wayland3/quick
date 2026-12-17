@@ -112,6 +112,45 @@ pub fn capture_foreground() -> Option<ForegroundWindow> {
     }
 }
 
+/// 截图前的前台窗口是否是我们自己的临时浮层（不能作为焦点恢复目标）
+///
+/// 浮层可见时恢复目标取 `OverlayManager::prev_window()`；但浮层处于退场、
+/// 或前台被临时窗口占住时，`capture_foreground` 仍可能拿到本进程的窗口。
+/// 这里只排除 `overlay` / `screenshot`，设置窗口等常规窗口保留为恢复目标。
+///
+/// Linux 侧拿不到其他 WebView 的 XID（GTK），保守地按进程过滤：设置窗口
+/// 不会成为恢复目标，这是已知限制。
+pub fn is_transient_overlay(
+    window: &ForegroundWindow,
+    overlay: Option<&tauri::WebviewWindow>,
+    screenshot: Option<&tauri::WebviewWindow>,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::is_transient_overlay_windows(window, overlay, screenshot)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (overlay, screenshot);
+        window.pid == std::process::id()
+    }
+}
+
+/// 显示窗口但不抢前台（贴图窗口用）
+pub fn show_without_activating(window: &tauri::WebviewWindow) -> Result<(), AppError> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::show_without_activating_windows(window)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // GTK 的 show 本身不主动抢焦点，最终由 WM 决定
+        window.show().map_err(AppError::from)
+    }
+}
+
 /// 检测当前进程是否提权
 pub fn current_process_elevated() -> bool {
     #[cfg(target_os = "windows")]
@@ -266,7 +305,7 @@ mod windows_impl {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumChildWindows, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-        IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNOACTIVATE,
     };
 
     pub fn capture_foreground_windows() -> Option<ForegroundWindow> {
@@ -499,6 +538,32 @@ mod windows_impl {
         let overlay_hwnd = overlay.hwnd().ok()?;
         let detail_hwnd = detail.and_then(|window| window.hwnd().ok());
         Some(hwnd != overlay_hwnd && detail_hwnd != Some(hwnd))
+    }
+
+    /// 前台窗口是否属于截图前的临时浮层（用于过滤焦点恢复目标）
+    pub fn is_transient_overlay_windows(
+        window: &ForegroundWindow,
+        overlay: Option<&tauri::WebviewWindow>,
+        screenshot: Option<&tauri::WebviewWindow>,
+    ) -> bool {
+        if window.hwnd == 0 {
+            return false;
+        }
+        [overlay, screenshot]
+            .into_iter()
+            .flatten()
+            .filter_map(|candidate| candidate.hwnd().ok())
+            .any(|hwnd| hwnd.0 as isize == window.hwnd)
+    }
+
+    /// 显示窗口但不激活（贴图窗口用）
+    pub fn show_without_activating_windows(window: &tauri::WebviewWindow) -> Result<(), AppError> {
+        let hwnd = window.hwnd()?;
+        // SAFETY: hwnd 来自 Tauri 的窗口；SW_SHOWNOACTIVATE 只显示、不抢前台
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        Ok(())
     }
 
     pub fn cursor_monitor_rect_windows() -> Result<MonitorRect, AppError> {

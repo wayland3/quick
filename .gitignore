@@ -11,6 +11,7 @@ pnpm-debug.log*
 
 # Tauri
 src-tauri/wix/*
+src-tauri/binaries/
 
 # 数据库与 blob
 *.db

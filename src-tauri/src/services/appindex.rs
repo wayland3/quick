@@ -1,7 +1,7 @@
 //! 应用索引采集与合并。
 //!
 //! 职责边界：
-//! - 文件系统遍历（开始菜单目录）与候选合并在此；
+//! - 文件系统遍历（开始菜单 / 桌面目录）与候选合并在此；
 //! - 快捷方式解析 / 注册表 / UWP 枚举在 `platform::apps`；
 //! - 落库在 `services::storage::replace_app_index`。
 
@@ -18,6 +18,7 @@ use std::time::Duration;
 
 /// 来源标识
 pub const SOURCE_START_MENU: &str = "start_menu";
+pub const SOURCE_DESKTOP: &str = "desktop";
 pub const SOURCE_APP_PATHS: &str = "app_paths";
 pub const SOURCE_UWP: &str = "uwp";
 
@@ -25,16 +26,17 @@ pub const SOURCE_UWP: &str = "uwp";
 pub const KIND_WIN32: &str = "win32";
 pub const KIND_UWP: &str = "uwp";
 
-/// 开始菜单目录最大递归深度（正常结构 ≤3）
+/// 快捷方式目录最大递归深度（正常结构 ≤3）
 const MAX_DIR_DEPTH: usize = 4;
 
 /// 来源优先级：同 key 时保留优先级高者（值越小越优先）
 fn source_priority(source: &str) -> u8 {
     match source {
         SOURCE_START_MENU => 0,
-        SOURCE_APP_PATHS => 1,
-        SOURCE_UWP => 2,
-        _ => 3,
+        SOURCE_DESKTOP => 1,
+        SOURCE_APP_PATHS => 2,
+        SOURCE_UWP => 3,
+        _ => 4,
     }
 }
 
@@ -66,6 +68,10 @@ pub struct ScanStats {
     pub start_menu_links: usize,
     /// 解析失败或目标不可用的快捷方式数
     pub start_menu_failed: usize,
+    /// 扫描到的桌面 `.lnk` 文件数
+    pub desktop_links: usize,
+    /// 桌面快捷方式解析失败数
+    pub desktop_failed: usize,
     /// App Paths 候选数
     pub app_paths: usize,
     /// UWP 候选数
@@ -99,26 +105,32 @@ pub fn build_index(candidates: Vec<AppCandidate>) -> Vec<AppIndexRow> {
         match chosen.get_mut(&key) {
             Some(existing) => {
                 // 多对一：同一应用的所有来源名字都保留为别名，
-                // 无论哪个来源胜出显示名，其余名字仍可被搜索命中
-                for name in candidate
-                    .aliases
-                    .iter()
+                // 无论哪个来源胜出显示名，其余名字仍可被搜索命中。
+                // 替换显示名时也必须把旧显示名收进别名，否则会丢名字。
+                let mut names: Vec<String> = Vec::new();
+                for name in std::iter::once(&existing.name)
+                    .chain(existing.aliases.iter())
                     .chain(std::iter::once(&candidate.name))
+                    .chain(candidate.aliases.iter())
                 {
                     let trimmed = name.trim();
-                    if !trimmed.is_empty() && !existing.aliases.iter().any(|a| a == trimmed) {
-                        existing.aliases.push(trimmed.to_string());
+                    if !trimmed.is_empty() && !names.iter().any(|known| known == trimmed) {
+                        names.push(trimmed.to_string());
                     }
                 }
+
                 if prefer(existing, &candidate) {
-                    // 保留现有
+                    existing.aliases = names
+                        .into_iter()
+                        .filter(|name| name != existing.name.trim())
+                        .collect();
                 } else {
-                    let names = std::mem::take(&mut existing.aliases);
-                    *existing = candidate;
-                    existing.aliases = names;
-                    existing
-                        .aliases
-                        .retain(|name| name.trim() != existing.name.trim());
+                    let mut winner = candidate;
+                    winner.aliases = names
+                        .into_iter()
+                        .filter(|name| name != winner.name.trim())
+                        .collect();
+                    *existing = winner;
                 }
             }
             None => {
@@ -242,27 +254,48 @@ fn executable_file_usable(target: &str) -> bool {
             .unwrap_or(false)
 }
 
-/// 采集全部来源并合并；单项来源失败时降级，不返回错误
-pub fn collect() -> AppIndexScan {
-    let links = collect_shortcut_paths(&start_menu_dirs());
-    let mut stats = ScanStats {
-        start_menu_links: links.len(),
-        ..ScanStats::default()
-    };
-    let mut candidates = Vec::new();
-
+/// 采集一组目录下的快捷方式候选
+///
+/// 返回 `(候选, .lnk 总数, 解析失败数)`；整组失败时降级为空，由调用方统计。
+fn collect_shortcut_candidates(
+    dirs: &[PathBuf],
+    source: &'static str,
+) -> (Vec<AppCandidate>, usize, usize) {
+    let links = collect_shortcut_paths(dirs);
+    let total = links.len();
     match apps::resolve_shortcuts(&links) {
-        Ok(scan) => {
-            stats.start_menu_failed = scan.failed;
-            for shortcut in scan.resolved {
-                candidates.push(start_menu_candidate(shortcut));
-            }
-        }
+        Ok(scan) => (
+            scan.resolved
+                .into_iter()
+                .map(|shortcut| shortcut_candidate(shortcut, source))
+                .collect(),
+            total,
+            scan.failed,
+        ),
         Err(error) => {
-            stats.start_menu_failed = links.len();
-            log::warn!("开始菜单快捷方式解析整体失败: {}", error);
+            log::warn!("快捷方式解析整体失败: source={}, error={}", source, error);
+            (Vec::new(), total, total)
         }
     }
+}
+
+/// 采集全部来源并合并；单项来源失败时降级，不返回错误
+pub fn collect() -> AppIndexScan {
+    let mut stats = ScanStats::default();
+    let mut candidates = Vec::new();
+
+    let (start_menu, links, failed) =
+        collect_shortcut_candidates(&start_menu_dirs(), SOURCE_START_MENU);
+    stats.start_menu_links = links;
+    stats.start_menu_failed = failed;
+    candidates.extend(start_menu);
+
+    // 桌面快捷方式覆盖未安装的便携程序（下载后直接建桌面快捷方式）
+    let (desktop, links, failed) =
+        collect_shortcut_candidates(&apps::desktop_dirs(), SOURCE_DESKTOP);
+    stats.desktop_links = links;
+    stats.desktop_failed = failed;
+    candidates.extend(desktop);
 
     let app_paths = apps::list_app_paths();
     stats.app_paths = app_paths.len();
@@ -285,9 +318,11 @@ pub fn collect() -> AppIndexScan {
 
     let rows = build_index(candidates);
     log::info!(
-        "app index scan: links={}, failed={}, app_paths={}, uwp={}, uwp_failed={}, rows={}",
+        "app index scan: links={}, failed={}, desktop_links={}, desktop_failed={}, app_paths={}, uwp={}, uwp_failed={}, rows={}",
         stats.start_menu_links,
         stats.start_menu_failed,
+        stats.desktop_links,
+        stats.desktop_failed,
         stats.app_paths,
         stats.uwp,
         stats.uwp_failed,
@@ -382,7 +417,7 @@ fn is_shortcut(path: &Path) -> bool {
     }
 }
 
-fn start_menu_candidate(shortcut: ResolvedShortcut) -> AppCandidate {
+fn shortcut_candidate(shortcut: ResolvedShortcut, source: &'static str) -> AppCandidate {
     // 显示名优先用平台提供的可读名（Linux 的 `.desktop` `Name=`），
     // 缺失时回退到快捷方式文件名。
     let stem_name = shortcut
@@ -426,7 +461,7 @@ fn start_menu_candidate(shortcut: ResolvedShortcut) -> AppCandidate {
         args: shortcut.args,
         icon_path,
         kind: KIND_WIN32.to_string(),
-        source: SOURCE_START_MENU.to_string(),
+        source: source.to_string(),
         aliases,
     }
 }
@@ -768,6 +803,36 @@ mod tests {
 
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "alpha");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 桌面来源快捷方式进入索引() {
+        let exe = existing_exe();
+        let rows = build_index(vec![candidate(
+            "桌面便携工具",
+            &exe,
+            SOURCE_DESKTOP,
+            KIND_WIN32,
+        )]);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, SOURCE_DESKTOP);
+        assert_eq!(rows[0].name, "桌面便携工具");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 同一目标时开始菜单名优先并保留桌面别名() {
+        let exe = existing_exe();
+        let rows = build_index(vec![
+            candidate("桌面名字", &exe, SOURCE_DESKTOP, KIND_WIN32),
+            candidate("开始菜单名字", &exe, SOURCE_START_MENU, KIND_WIN32),
+        ]);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "开始菜单名字");
+        assert!(rows[0].aliases.contains(&"桌面名字".to_string()));
     }
 
     #[test]
