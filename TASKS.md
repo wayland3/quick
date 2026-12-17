@@ -132,7 +132,7 @@
 - `npm run verify` 全绿
 - Windows PowerShell / cmd / Git Bash 至少一种手测通过
 
-交叉评审：GLM-5.3（2026-12-17）PASS（L2，1 轮），详见 `docs/reviews/T-705.md`。评审 NONBLOCK 已修复；Linux bash/zsh 手测列入发布测试。
+交叉评审：GLM-5.3（2026-12-17）PASS（L2，1 轮）。评审 NONBLOCK 已修复；Linux bash/zsh 手测列入发布测试。
 
 ### T-706 桌面快捷方式纳入应用索引
 
