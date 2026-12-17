@@ -73,12 +73,19 @@ fn install_cli(source: &Path, dest: &Path) -> Result<(), String> {
     }
 }
 
+/// 一次同步的结果：调用方据此决定是否提示用户重开终端
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncOutcome {
+    /// 本次是否首次（或重新）把 bin 目录写入了 PATH
+    pub path_added: bool,
+}
+
 /// 同步 CLI、入口与 PATH。
 pub fn reconcile(
     data_dir: &Path,
     cli_source: &Path,
     custom_commands: &[CustomCommand],
-) -> Result<(), String> {
+) -> Result<SyncOutcome, String> {
     let bin_dir = commands::bin_dir(data_dir);
     std::fs::create_dir_all(&bin_dir).map_err(|error| format!("创建命令目录失败：{}", error))?;
 
@@ -96,9 +103,10 @@ pub fn reconcile(
     commands::sync_entries(&bin_dir, &cli, &tokens)?;
     if tokens.is_empty() {
         // 没有命令时不改动用户 PATH；首次添加命令时会再同步
-        return Ok(());
+        return Ok(SyncOutcome { path_added: false });
     }
-    commands::ensure_path(&bin_dir)
+    let path_added = commands::ensure_path(&bin_dir)?;
+    Ok(SyncOutcome { path_added })
 }
 
 #[cfg(test)]
@@ -135,5 +143,21 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(source);
         let _ = std::fs::remove_dir_all(dest_dir);
+    }
+
+    #[test]
+    fn empty_commands_do_not_touch_path() {
+        let source_dir = temp_dir("empty-source");
+        let data_dir = temp_dir("empty-data");
+        std::fs::create_dir_all(&source_dir).expect("create source");
+        let source = source_dir.join(commands::cli_file_name());
+        std::fs::write(&source, b"cli").expect("write cli");
+
+        let outcome = reconcile(&data_dir, &source, &[]).expect("reconcile");
+        assert!(!outcome.path_added);
+        assert!(commands::cli_path(&commands::bin_dir(&data_dir)).is_file());
+
+        let _ = std::fs::remove_dir_all(source_dir);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 }

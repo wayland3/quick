@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run cli:build && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run cli:build:release && npm run build",
+    "beforeBuildCommand": "npm run build && npm run cli:build:release",
     "frontendDist": "../dist"
   },
   "app": {

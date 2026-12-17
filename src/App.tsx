@@ -164,10 +164,12 @@ function App() {
       keys: string[];
       failed: string[];
       errors: string[];
+      notices?: string[];
     }>('settings://changed', (event) => {
       const keys = event.payload?.keys ?? [];
       const failed = event.payload?.failed ?? [];
       const errors = event.payload?.errors ?? [];
+      const notices = event.payload?.notices ?? [];
 
       if (keys.includes('theme')) {
         ipc.settingsGet()
@@ -181,6 +183,9 @@ function App() {
       }
       if (errors.length > 0) {
         messages.push(...errors);
+      }
+      if (notices.length > 0) {
+        messages.push(...notices);
       }
       if (messages.length > 0) {
         setToast({ message: messages.join('；'), level: 'info' });

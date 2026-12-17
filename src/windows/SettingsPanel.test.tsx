@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { listen } from '@tauri-apps/api/event';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { SettingsPanel } from './SettingsPanel';
 import { ipc } from '../lib/ipc';
@@ -126,6 +127,35 @@ describe('设置窗口命令页', () => {
         custom_commands: [added],
       });
     });
+  });
+
+  it('首次写入命令 PATH 后提示重开终端', async () => {
+    type SettingsChangedEvent = {
+      payload?: { errors?: string[]; notices?: string[] };
+    };
+    let handler: ((event: SettingsChangedEvent) => void) | undefined;
+    vi.mocked(listen).mockImplementation(
+      ((event: string, callback: (event: SettingsChangedEvent) => void) => {
+        if (event === 'settings://changed') handler = callback;
+        return Promise.resolve(() => undefined);
+      }) as unknown as typeof listen,
+    );
+
+    render(<SettingsPanel />);
+    await waitFor(() => expect(screen.getByText('常规')).toBeDefined());
+    await waitFor(() => expect(handler).toBeDefined());
+
+    await act(async () => {
+      handler?.({
+        payload: {
+          notices: [
+            '已把命令目录加入 PATH，请重新打开 cmd / 终端后生效；之后增删改命令无需重启终端',
+          ],
+        },
+      });
+    });
+
+    expect(screen.getByText(/请重新打开 cmd \/ 终端/)).toBeDefined();
   });
 });
 

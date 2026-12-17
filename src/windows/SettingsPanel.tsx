@@ -34,6 +34,7 @@ export function SettingsPanel() {
   const [activeTab, setActiveTab] = useState<SettingsTab>('general');
   const [settings, setSettings] = useState<Settings | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     ipc.settingsGet()
@@ -41,14 +42,18 @@ export function SettingsPanel() {
       .catch((err) => setError(String(err)));
   }, []);
 
-  // 设置保存后的副作用失败（如终端命令 PATH 未写入）只通过事件上报，
+  // 设置保存后的副作用结果（失败 / 提醒）只通过事件上报，
   // 设置窗口需要自己展示，否则用户只看到保存成功。
   useEffect(() => {
     let unlisten: (() => void) | undefined;
-    listen<{ errors?: string[] }>('settings://changed', (event) => {
+    listen<{ errors?: string[]; notices?: string[] }>('settings://changed', (event) => {
       const errors = event.payload?.errors ?? [];
       if (errors.length > 0) {
         setError(errors.join('；'));
+      }
+      const notices = event.payload?.notices ?? [];
+      if (notices.length > 0) {
+        setNotice(notices.join('；'));
       }
     })
       .then((stop) => {
@@ -67,6 +72,7 @@ export function SettingsPanel() {
     if (!settings) return;
     
     setError(null);
+    setNotice(null);
     
     try {
       const updated = await ipc.settingsUpdate({ [key]: value });
@@ -120,6 +126,12 @@ export function SettingsPanel() {
         {error && (
           <div className="mb-6 border-l-2 border-[var(--danger)] px-4 py-3 text-sm text-[var(--danger)]">
             {error}
+          </div>
+        )}
+
+        {notice && (
+          <div className="mb-6 border-l-2 border-[var(--accent)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--text)]">
+            {notice}
           </div>
         )}
 

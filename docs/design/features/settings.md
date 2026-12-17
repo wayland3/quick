@@ -41,7 +41,7 @@
 
 ## 终端命令页
 
-「命令」页编辑 `Settings.custom_commands`，走通用 `onUpdate('custom_commands', …)` 保存链路。保存后由 `settings_update` 的 `apply_side_effects` 调用 `services::custom_commands::reconcile` 重建 CLI 入口与 PATH；失败不回滚设置，错误通过 `settings://changed.errors` 提示。实现细节见 `docs/design/features/commands.md`。
+「命令」页编辑 `Settings.custom_commands`，走通用 `onUpdate('custom_commands', …)` 保存链路。保存后由 `settings_update` 的 `apply_side_effects` 调用 `services::custom_commands::reconcile` 重建 CLI 入口与 PATH；失败不回滚设置，错误通过 `settings://changed.errors` 提示；首次新增 PATH 通过 `settings://changed.notices` 提示重开终端。实现细节见 `docs/design/features/commands.md`。
 
 ## 常规页划词说明
 

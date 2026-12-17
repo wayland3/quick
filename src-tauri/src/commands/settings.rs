@@ -29,6 +29,8 @@ struct SettingsChanged {
     failed: Vec<String>,
     /// 其他副作用失败（已转成用户可读文案，直接展示）
     errors: Vec<String>,
+    /// 非错误的提醒（如首次写入命令 PATH 后需重开终端）
+    notices: Vec<String>,
 }
 
 /// 设置副作用执行结果
@@ -37,6 +39,8 @@ struct SideEffectReport {
     failed_hotkeys: Vec<String>,
     /// 非热键类失败（如开机自启），错误文案可直接展示
     errors: Vec<String>,
+    /// 非错误的提醒文案
+    notices: Vec<String>,
 }
 
 /// 读取设置
@@ -96,6 +100,7 @@ pub async fn settings_update(
                 keys: changed,
                 failed: report.failed_hotkeys.clone(),
                 errors: report.errors.clone(),
+                notices: report.notices.clone(),
             },
         )
         .map_err(|e| AppError::Internal(format!("广播设置变更失败：{}", e)))?;
@@ -134,6 +139,7 @@ fn apply_side_effects(
     let mut report = SideEffectReport {
         failed_hotkeys: Vec::new(),
         errors: Vec::new(),
+        notices: Vec::new(),
     };
 
     // 热键：逐个改绑（新键注册成功才注销旧键）
@@ -193,9 +199,19 @@ fn apply_side_effects(
 
     // 终端命令宏：重建入口并确保 bin 目录在 PATH 中
     if changed.contains(&"custom_commands".to_string()) {
-        if let Err(error) = sync_custom_commands(app, next) {
-            log::warn!("sync custom commands failed: {}", error);
-            report.errors.push(format!("终端命令未完全生效：{}", error));
+        match sync_custom_commands(app, next) {
+            Ok(outcome) => {
+                if outcome.path_added {
+                    report.notices.push(
+                        "已把命令目录加入 PATH，请重新打开 cmd / 终端后生效；之后增删改命令无需重启终端"
+                            .to_string(),
+                    );
+                }
+            }
+            Err(error) => {
+                log::warn!("sync custom commands failed: {}", error);
+                report.errors.push(format!("终端命令未完全生效：{}", error));
+            }
         }
     }
 
@@ -203,7 +219,10 @@ fn apply_side_effects(
 }
 
 /// 重建 quick-cli 入口；失败只影响终端命令，不回滚设置保存
-fn sync_custom_commands(app: &tauri::AppHandle, settings: &Settings) -> Result<(), String> {
+fn sync_custom_commands(
+    app: &tauri::AppHandle,
+    settings: &Settings,
+) -> Result<custom_commands::SyncOutcome, String> {
     let data_dir = app
         .try_state::<DbPath>()
         .and_then(|path| path.as_path().parent().map(PathBuf::from))

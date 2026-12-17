@@ -235,12 +235,18 @@ pub fn run() {
                 services::custom_commands::locate_cli_source(&extra_dirs),
             ) {
                 (Some(data_dir), Some(source)) => {
-                    if let Err(error) = services::custom_commands::reconcile(
+                    match services::custom_commands::reconcile(
                         &data_dir,
                         &source,
                         &settings.custom_commands,
                     ) {
-                        log::warn!("sync custom commands at startup failed: {}", error);
+                        Ok(outcome) if outcome.path_added => log::info!(
+                            "custom commands: added bin dir to user PATH; already-open terminals need reopen"
+                        ),
+                        Ok(_) => {}
+                        Err(error) => {
+                            log::warn!("sync custom commands at startup failed: {}", error)
+                        }
                     }
                 }
                 (Some(_), None) => {

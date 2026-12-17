@@ -114,6 +114,8 @@ export interface SettingsChangedPayload {
   failed: string[];
   /** 其他副作用失败（已转成用户可读文案） */
   errors: string[];
+  /** 非错误的提醒（如首次写入命令 PATH 后需重开终端） */
+  notices: string[];
 }
 
 export const FILTERS: ReadonlyArray<{ id: ClipFilter; label: string }> = [

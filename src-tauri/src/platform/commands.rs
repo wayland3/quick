@@ -203,13 +203,14 @@ mod windows_impl {
         })
     }
 
-    /// 把 bin 目录写入 HKCU\Environment\Path，并通知新进程环境变化
-    pub fn ensure_path(bin_dir: &Path) -> Result<(), String> {
+    /// 把 bin 目录写入 HKCU\Environment\Path，并通知新进程环境变化。
+    /// 返回 true 表示本次新增了 PATH 条目（已打开终端不会自动刷新）。
+    pub fn ensure_path(bin_dir: &Path) -> Result<bool, String> {
         let dir = bin_dir.to_string_lossy().into_owned();
         let key = open_environment_key()?;
         let (current, kind) = read_user_path(key.0)?;
         if path_contains(&current, &dir) {
-            return Ok(());
+            return Ok(false);
         }
 
         let next = if current.trim().is_empty() {
@@ -255,7 +256,7 @@ mod windows_impl {
                 None,
             );
         }
-        Ok(())
+        Ok(true)
     }
 
     fn search_path(name: &str) -> Option<PathBuf> {
@@ -325,6 +326,23 @@ mod windows_impl {
             .map_err(|error| format!("启动 sh 失败：{}", error))?;
 
         Ok(status.code().unwrap_or(1))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn path_contains_matches_case_insensitively_and_ignores_quotes() {
+            let dir = r"C:\Users\Me\AppData\Roaming\quick\bin";
+            assert!(path_contains(&format!(r#""{}";C:\Windows"#, dir), dir));
+            assert!(path_contains(
+                r"c:\users\me\appdata\roaming\quick\bin\;C:\Windows",
+                dir
+            ));
+            assert!(!path_contains(r"C:\Windows;C:\Program Files", dir));
+            assert!(!path_contains("", dir));
+        }
     }
 }
 
@@ -434,14 +452,14 @@ mod linux_impl {
         Ok(files)
     }
 
-    fn ensure_rc_file(rc: &Path, dir: &str, block: &str) -> Result<(), String> {
+    fn ensure_rc_file(rc: &Path, dir: &str, block: &str) -> Result<bool, String> {
         let content = match std::fs::read_to_string(rc) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(format!("读取 shell 配置失败：{}", error)),
         };
         if content.contains(&format!("\":{dir}:\"")) {
-            return Ok(());
+            return Ok(false);
         }
         let next = upsert_block(&content, block);
         let mut file = std::fs::OpenOptions::new()
@@ -451,20 +469,23 @@ mod linux_impl {
             .open(rc)
             .map_err(|error| format!("打开 shell 配置失败：{}", error))?;
         file.write_all(next.as_bytes())
-            .map_err(|error| format!("写入 shell 配置失败：{}", error))
+            .map_err(|error| format!("写入 shell 配置失败：{}", error))?;
+        Ok(true)
     }
 
-    /// 在 shell 配置中幂等写入 PATH 块；已打开的终端需要重开或 source
-    pub fn ensure_path(bin_dir: &Path) -> Result<(), String> {
+    /// 在 shell 配置中幂等写入 PATH 块；已打开的终端需要重开或 source。
+    /// 返回 true 表示本次至少写入了一个新的 PATH 块。
+    pub fn ensure_path(bin_dir: &Path) -> Result<bool, String> {
         let dir = shell_escape(&bin_dir.to_string_lossy());
         let block = format!(
             "# >>> quick commands >>>\ncase \":$PATH:\" in\n  *\":{dir}:\"*) ;;\n  *) export PATH=\"{dir}:$PATH\" ;;\nesac\n# <<< quick commands <<<\n"
         );
 
+        let mut changed = false;
         for rc in rc_files()? {
-            ensure_rc_file(&rc, &dir, &block)?;
+            changed |= ensure_rc_file(&rc, &dir, &block)?;
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// 由 sh 执行模板，额外参数作为 `$1`、`$2`…

@@ -55,8 +55,11 @@ pub struct Settings {
 
 - Windows：写入 `HKCU\Environment\Path`，保留原值类型（`REG_SZ` / `REG_EXPAND_SZ`），并广播 `WM_SETTINGCHANGE`。读取失败时不覆盖原 PATH。
 - Linux：向当前 shell 的 rc 文件（`.zshrc` / `.bashrc` / `.profile`）写入带 `>>> quick commands >>>` 标记的幂等 PATH 块。
-- 已打开的终端不会被 retroactively 修改，需要重开或 source。
+- `ensure_path` 返回本次是否真正新增了 PATH（`true` = 写入成功且原先不存在）；`reconcile` 通过 `SyncOutcome.path_added` 向上传递。
+- 设置保存时若 `path_added == true`，`apply_side_effects` 把「请重新打开 cmd / 终端」写入 `settings://changed.notices`，设置页和主窗口提醒用户；之后修改模板/入口不会重复提示。
+- 启动对账新增 PATH 时只记日志，不强行弹窗（页面不可见）；已打开的终端不会被 retroactively 修改，需要重开或 source。
 - PATH 配置失败不回滚设置保存：设置已合法落库，错误通过 `settings://changed.errors` 提示。
+- 已生成入口的新增/删除对已打开终端立即生效（只要其 PATH 已包含 bin 目录）；只有首次新增 PATH 才需要重开终端。
 
 ## 4. quick-cli
 

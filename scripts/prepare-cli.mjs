@@ -9,6 +9,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
+import './ensure-dist.mjs';
 
 const release = process.argv.includes('--release');
 const manifest = join('src-tauri', 'Cargo.toml');
