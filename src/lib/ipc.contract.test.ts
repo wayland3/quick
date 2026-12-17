@@ -6,7 +6,7 @@ import type {
   Settings,
 } from './clipboard';
 import type { AppIndexRebuildResult, LauncherItem, LauncherQueryResult } from './launcher';
-import type { HotkeyProbeResult } from './ipc';
+import type { HotkeyProbeResult, ScreenshotPayload } from './ipc';
 
 import ClipboardItemKeys from './contract/ClipboardItem.keys.json';
 import ClipboardDetailKeys from './contract/ClipboardDetail.keys.json';
@@ -16,6 +16,7 @@ import AppIndexRebuildResultKeys from './contract/AppIndexRebuildResult.keys.jso
 import LauncherItemKeys from './contract/LauncherItem.keys.json';
 import LauncherQueryResultKeys from './contract/LauncherQueryResult.keys.json';
 import HotkeyProbeResultKeys from './contract/HotkeyProbeResult.keys.json';
+import ScreenshotPayloadKeys from './contract/ScreenshotPayload.keys.json';
 
 /**
  * IPC 契约测试
@@ -169,6 +170,22 @@ describe('IPC 契约', () => {
 
       const keys = Object.keys(result).sort();
       expect(keys).toEqual(HotkeyProbeResultKeys.sort());
+    });
+  });
+
+  describe('ScreenshotPayload 字段集合', () => {
+    it('与 Rust 序列化一致', () => {
+      const payload: ScreenshotPayload = {
+        shot_id: 1,
+        png_base64: '',
+        width: 0,
+        height: 0,
+        windows: [],
+        cursor: null,
+      };
+
+      const keys = Object.keys(payload).sort();
+      expect(keys).toEqual(ScreenshotPayloadKeys.sort());
     });
   });
 });

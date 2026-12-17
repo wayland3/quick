@@ -7,7 +7,7 @@
 mod state;
 
 use crate::error::AppError;
-use crate::models::ScreenshotPayload;
+use crate::models::{ScreenPoint, ScreenRect, ScreenshotPayload};
 use crate::platform::focus::{self, ForegroundWindow, MonitorRect};
 use crate::services::pin::PinManager;
 use crate::services::window::{HideReason, OverlayManager};
@@ -33,6 +33,9 @@ const UI_READY_FIRST_TIMEOUT: Duration = Duration::from_millis(3000);
 /// 单张 PNG 上限（base64 前）
 const MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
 
+/// 悬停窗口裁剪后的最小可见尺寸（物理像素）：太小说明只露出边角，不值得高亮
+const MIN_HOVER_WINDOW_SIZE: i32 = 8;
+
 /// 一次截图的内存状态
 struct ActiveShot {
     id: u64,
@@ -42,6 +45,10 @@ struct ActiveShot {
     prev: Option<ForegroundWindow>,
     /// 采集自哪块显示器（贴图定位用）
     monitor: MonitorRect,
+    /// 采集时刻的顶层窗口矩形（已裁剪到显示器，最上层在前）
+    windows: Vec<ScreenRect>,
+    /// 采集时刻光标位置（显示器内物理像素）
+    cursor: Option<ScreenPoint>,
 }
 
 #[derive(Default)]
@@ -220,6 +227,8 @@ impl ScreenshotManager {
             png_base64: shot.png_base64.clone(),
             width: shot.width,
             height: shot.height,
+            windows: shot.windows.clone(),
+            cursor: shot.cursor,
         })
     }
 
@@ -353,6 +362,35 @@ pub fn is_active(app: &tauri::AppHandle) -> bool {
         .unwrap_or(false)
 }
 
+/// 屏幕绝对坐标的窗口矩形 → 显示器内相对坐标，丢弃只露出边角的窗口
+///
+/// 保留入参的 z-order（前端按顺序做命中测试，最上层在前）。
+fn clip_windows_to_monitor(windows: &[ScreenRect], monitor: &MonitorRect) -> Vec<ScreenRect> {
+    let monitor_right = monitor.x + monitor.width as i32;
+    let monitor_bottom = monitor.y + monitor.height as i32;
+
+    windows
+        .iter()
+        .filter_map(|rect| {
+            let left = rect.x.max(monitor.x);
+            let top = rect.y.max(monitor.y);
+            let right = (rect.x + rect.width as i32).min(monitor_right);
+            let bottom = (rect.y + rect.height as i32).min(monitor_bottom);
+            let width = right - left;
+            let height = bottom - top;
+            if width < MIN_HOVER_WINDOW_SIZE || height < MIN_HOVER_WINDOW_SIZE {
+                return None;
+            }
+            Some(ScreenRect {
+                x: left - monitor.x,
+                y: top - monitor.y,
+                width: width as u32,
+                height: height as u32,
+            })
+        })
+        .collect()
+}
+
 /// 采集 → 编码 → 显示窗口
 fn run_capture(
     app: &tauri::AppHandle,
@@ -363,6 +401,20 @@ fn run_capture(
     std::thread::sleep(CAPTURE_DELAY);
 
     let image = crate::platform::screenshot::capture(&monitor)?;
+
+    // 与冻结画面同一时刻取窗口快照：截图窗口显示后画面不再变化，
+    // 窗口列表与图像同源才能保证悬停高亮框和像素对齐。
+    let hover = crate::platform::screenshot::hover_info();
+    let windows = clip_windows_to_monitor(&hover.windows, &monitor);
+    let cursor = hover.cursor.map(|point| ScreenPoint {
+        x: point.x - monitor.x,
+        y: point.y - monitor.y,
+    });
+    log::info!(
+        "screenshot: hover targets: {} windows in monitor",
+        windows.len()
+    );
+
     let png = crate::platform::imaging::rgba_to_png(image.width, image.height, &image.rgba)?;
     if png.len() > MAX_PNG_BYTES {
         log::warn!("screenshot: PNG too large: {} bytes", png.len());
@@ -391,6 +443,8 @@ fn run_capture(
             height: image.height,
             prev,
             monitor,
+            windows,
+            cursor,
         });
         let steps = state::advance(&mut inner.session, Event::Captured { shot_id: id });
         debug_assert!(steps.contains(&Step::AwaitFirstFrame));
@@ -546,5 +600,85 @@ mod tests {
     #[allow(non_snake_case)]
     fn 非法base64被拒绝() {
         assert!(decode_png_base64("!!!not-base64!!!").is_err());
+    }
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> ScreenRect {
+        ScreenRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 裁剪窗口到显示器并转相对坐标() {
+        let monitor = MonitorRect {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let clipped = clip_windows_to_monitor(
+            &[
+                rect(1900, 100, 200, 200),
+                rect(2000, 200, 800, 600),
+                rect(4000, 300, 800, 400),
+            ],
+            &monitor,
+        );
+
+        assert_eq!(
+            clipped,
+            vec![
+                rect(0, 100, 180, 200),
+                rect(80, 200, 800, 600),
+                rect(2080, 300, 480, 400),
+            ]
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 显示器外的窗口被丢弃() {
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert!(clip_windows_to_monitor(&[rect(-500, -500, 400, 400)], &monitor).is_empty());
+        assert!(clip_windows_to_monitor(&[rect(2000, 100, 400, 400)], &monitor).is_empty());
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 裁剪后过小的窗口被丢弃() {
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert!(clip_windows_to_monitor(&[rect(1915, 100, 100, 100)], &monitor).is_empty());
+        assert!(clip_windows_to_monitor(&[rect(0, 0, 1920, 4)], &monitor).is_empty());
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 裁剪保留最上层顺序() {
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let clipped = clip_windows_to_monitor(
+            &[rect(100, 100, 200, 200), rect(0, 0, 1920, 1080)],
+            &monitor,
+        );
+        assert_eq!(clipped[0], rect(100, 100, 200, 200));
+        assert_eq!(clipped[1], rect(0, 0, 1920, 1080));
     }
 }

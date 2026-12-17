@@ -22,6 +22,24 @@ export interface ScreenshotPayload {
   png_base64: string;
   width: number;
   height: number;
+  /** 截图时刻的顶层窗口矩形（显示器内物理像素，最上层在前） */
+  windows: ScreenshotRect[];
+  /** 截图时刻光标位置（显示器内物理像素） */
+  cursor: ScreenshotPoint | null;
+}
+
+/** 显示器内物理像素矩形 */
+export interface ScreenshotRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** 显示器内物理像素点 */
+export interface ScreenshotPoint {
+  x: number;
+  y: number;
 }
 
 /** 贴图窗口拉取的图像数据（对应 Rust `PinPayload`） */

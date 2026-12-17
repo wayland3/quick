@@ -70,6 +70,24 @@ pub struct LauncherQueryResult {
     pub hint: Option<String>,
 }
 
+/// 显示器或窗口的矩形，物理像素
+///
+/// 截图 payload 里是**显示器内相对坐标**（左上角为 0,0）；平台层返回屏幕绝对坐标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 屏幕坐标点（物理像素）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
 /// 截图窗口拉取的图像数据（`screenshot_payload` 返回）
 ///
 /// 宽高是**物理像素**；前端用实际渲染尺寸换算裁剪，不依赖后端缩放。
@@ -79,6 +97,10 @@ pub struct ScreenshotPayload {
     pub png_base64: String,
     pub width: u32,
     pub height: u32,
+    /// 截图时刻显示器内的顶层窗口矩形（相对显示器左上角，最上层在前）
+    pub windows: Vec<ScreenRect>,
+    /// 截图时刻光标位置（相对显示器左上角），用于首帧高亮
+    pub cursor: Option<ScreenPoint>,
 }
 
 /// 贴图窗口拉取的图像数据（`pin_payload` 返回）
@@ -922,6 +944,31 @@ mod settings_tests {
         };
 
         let value = serde_json::to_value(&result).expect("serialize");
+        let mut actual: Vec<String> = value.as_object().expect("object").keys().cloned().collect();
+        actual.sort();
+
+        let mut expected_sorted = expected;
+        expected_sorted.sort();
+
+        assert_eq!(actual, expected_sorted);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn ScreenshotPayload字段集合与前端fixture一致() {
+        let fixture = include_str!("../../src/lib/contract/ScreenshotPayload.keys.json");
+        let expected: Vec<String> = serde_json::from_str(fixture).expect("parse fixture");
+
+        let payload = ScreenshotPayload {
+            shot_id: 1,
+            png_base64: String::new(),
+            width: 0,
+            height: 0,
+            windows: vec![],
+            cursor: None,
+        };
+
+        let value = serde_json::to_value(&payload).expect("serialize");
         let mut actual: Vec<String> = value.as_object().expect("object").keys().cloned().collect();
         actual.sort();
 

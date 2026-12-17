@@ -91,10 +91,27 @@ pub struct Settings {
 - `command_macros`：名称校验、最长前缀、参数切分、大小写
 - `platform::commands`：入口创建与过期清理
 - `cli`：`argv[0]` 与 `--as` 解析
-- 前端：命令页添加、名称规范化、保存 payload
+- 前端：`commands` 纯函数（规范化、校验、原位替换）与命令页行内新增/编辑/取消/校验提示
 - 手动：Windows PowerShell / cmd / Git Bash + Linux bash/zsh；`g p`、`g c`、`g c aaa`、`g m dev`、带空格参数、修改/删除后的入口同步
 
-## 7. 已知边界
+## 7. 设置页交互
+
+`src/lib/commands.ts` 承载前端纯逻辑：`normalizeCommandName`、`validateCustomCommand(commands, draft, excludeIndex)`、`upsertCustomCommand(commands, draft, index)`。规则与后端 `validate_custom_commands` 一致，仅用于把错误就近展示；最终以后端校验为准。
+
+`CommandsTab` 用单一编辑态 `{ kind: 'new' } | { kind: 'existing'; index } | null` 驱动列表：
+
+- 新增行只存在于本地草稿，点保存才通过 `settings_update` 落库，避免空命令触发的后端校验失败和入口对账
+- 编辑在原行内完成，保存即原位替换；不允许两行同时编辑
+- 保存要等后端返回：成功才关闭编辑器，失败保留草稿并在该行下方显示后端文案（`updateSetting` 返回 `{ ok, message }`）
+- 有请求在途时锁住列表的编辑/删除/新增、行内输入与保存，避免设置异步更新期间按下标寻址的编辑态错位
+- 切换到其他行或删除命令会取消当前编辑：草稿不落库，取消是显式的代价最小的取舍
+- 每行校验错误显示在该行下方，改草稿时清空；行内保存按钮在名称为空或模板为空时禁用
+- 编辑器默认紧凑（模板框 2 行、可向下拖拽拉高），避免进入编辑时把整行撑开
+- `Esc` 用窗口级捕获监听取消编辑，不依赖事件冒泡到容器；`isComposing` 期间的 `Esc` 留给输入法，不取消编辑
+- 删除失败、达到 50 条上限等列表级错误显示在「新增命令」按钮上方
+- 前端校验按后端语义对齐：名称 1–3 个 `[A-Za-z0-9][A-Za-z0-9_-]*` 词、保留名 `quick-cli`、Windows 设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）、模板非空且 **UTF-8 字节 ≤ 4096**、不含 `\0`
+
+## 8. 已知边界
 
 - 模板按 POSIX sh 解释；PowerShell 语法需要显式 `powershell -Command`
 - Windows 无 Git for Windows / 无 `sh.exe` 时命令不可用，会给出提示

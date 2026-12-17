@@ -59,6 +59,55 @@ src/lib/screenshot.ts               选区/坐标/文件名的纯函数
 - 截图前若主浮层可见：用新增的 `HideReason::Screenshot` 隐藏——立即隐藏、状态直接回 `Hidden`、**不**恢复焦点（`hide` 的恢复线程会与截图窗口抢前台）。恢复目标在隐藏**之前**取：浮层可见用 `overlay.prev_window()`，否则 `capture_foreground()` 并排除本进程的 `overlay` / `screenshot` 窗口（Windows 按 hwnd 精确排除，设置窗口仍可作为恢复目标；Linux 拿不到 XID，按进程过滤，设置窗口不会成为恢复目标——已知限制）。
 - Wayland：`begin` 在连 X11 之前先判 `platform::screenshot::is_unsupported_session()`，直接返回 `ScreenshotUnsupported`；否则纯 Wayland 会先报「X11 connect failed」的内部错误，用户看不到「切换 X11」的提示。
 
+### 窗口识别（悬停高亮）
+
+未拖框时高亮光标下的顶层窗口、其余区域压暗，单击直接选中该窗口；单击桌面空白选中整个显示器。
+
+- **采集时刻同一线程枚举**：`capture()` 之后、截图窗口显示之前，枚举顶层窗口矩形与光标位置。截图窗口盖住屏幕后画面已冻结，窗口列表与冻结图同源才能保证高亮框不偏；选区交互期间不再刷新。代价：交互中窗口移动时高亮是过期快照，按「看到的冻结画面」处理即可。
+- 平台层只返回**屏幕绝对坐标**；`clip_windows_to_monitor` 在服务层裁剪成**显示器内相对坐标**（纯函数，可在任意平台单测）。
+- Windows：
+  - `EnumWindows`（本身按 z-order 从顶到底）遍历；过滤 `IsWindowVisible` 为假、`IsIconic` 为真、DWM cloaked、面积为 0、本进程窗口、`WS_EX_TRANSPARENT`（点击穿透）、`WS_EX_TOOLWINDOW` + `WS_EX_NOACTIVATE`（Tauri / Electron 的 16×16 消息窗口；任务栏没有 NOACTIVATE，不会被误伤）。
+  - 不过滤普通 `WS_EX_TOOLWINDOW`：可见的工具窗口 / 弹出菜单也在冻结画面里，排除后高亮会落在它背后的窗口上，反而对不上画面。
+  - 矩形优先 `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`（去掉 Win10/11 的不可见缩放边框）；失败回退 `GetWindowRect`，会多出约 7px 透明边，作为降级可接受。
+  - `Progman` / `WorkerW` 保留：它们在 z-order 最底部，裁剪后正好是显示器矩形，天然承担「桌面 = 整屏」的回退语义。
+- X11：
+  - `_NET_CLIENT_LIST_STACKING` 取窗口列表（EWMH 规范是**自下而上**，反转后为自上而下）；取不到时回退 `query_tree`（同样是自下而上）。
+  - 过滤 `map_state != Viewable`、`override_redirect`、`_NET_WM_STATE_HIDDEN`、`_NET_WM_PID == 本进程`。
+  - 位置：`get_geometry` + `translate_coordinates(window → root)` 得到客户端区原点，再叠加 `_NET_FRAME_EXTENTS`：
+    ```
+    left   = client_left - extents[0]
+    top    = client_top  - extents[2]
+    width  = client_width  + extents[0] + extents[1]
+    height = client_height + extents[2] + extents[3]
+    ```
+    取不到 extents 按 0 处理；单个窗口的 `translate_coordinates` 失败只跳过该窗口，不影响整批。
+  - CSD（客户端自绘标题栏）窗口 `_NET_FRAME_EXTENTS` 为 0，高亮框会比含阴影的视觉边界小一圈，列入已知限制。
+- **不读窗口标题、进程名**：只保留矩形，避免隐私面扩大；日志只记条数。
+- 裁剪：`clip_windows_to_monitor(windows, monitor)` 保留 z-order，丢弃裁剪后小于 8×8 的项；单测覆盖部分越界 / 完全越界 / 负坐标。
+- 平台接口：
+  ```rust
+  pub struct ScreenRect { pub x: i32, pub y: i32, pub width: u32, pub height: u32 }
+  pub struct HoverInfo { pub windows: Vec<ScreenRect>, pub cursor: Option<ScreenPoint> }
+
+  /// 采集时刻的窗口列表（屏幕绝对坐标、最上层在前）与光标位置
+  pub fn hover_info() -> HoverInfo;
+  ```
+- 降级：枚举失败返回空列表 / `None`，前端退化为「无悬停高亮 + 单击整屏」，拖拽截图不受影响；不新增错误码。
+
+### 悬停与点击（前端）
+
+- `payload` 里的矩形是显示器内物理像素，按 `scale = shot.width / img.clientWidth` 换算成 CSS px；和 `toCropRect` 用同一比例，保证高亮框、选区、导出裁剪一致。
+- `toViewportRect` **不取整**：物理 → CSS → 物理（导出）必须精确往返，取整会让高亮框 / 选区 / PNG 差 1px。
+- `cursor` 只用于首帧种子（best-effort）：换算后先算一次 hover；鼠标一动就以指针位置为准。光标落在显示器外按未命中处理。
+- 未选中时按下：位移 < 4 CSS px 视为点击 → 选中光标下窗口；命中不到窗口（桌面空白）→ 选中整屏。规则与当前工具无关（未选中时先选区域，才能画标注）。
+- 位移 ≥ 4 px 进入自由框选；拖动期间不渲染悬停高亮。
+- 已选中且 `tool === 'select'` 时，点选区外同样按「点击选窗口 / 整屏」处理；标注工具下点选区外一律忽略（保持标注坐标不错位）。
+- 位移在 4–8px 之间（超过点击阈值但不足最小选区）：按起点位置的窗口 / 整屏处理，而不是清空选区——避免「点一下手抖什么都没发生」。
+- 双击复制只在「按下时选区已存在」时生效（`selectionGestureRef === 'existing'`）：快速点 A 再点 B 是重选，不应静默写剪贴板。
+- 高亮渲染：目标矩形 1px 白描边 + 尺寸标签，外部用 `box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45)` 压暗，目标保持 0% 压暗（原亮度）。目标覆盖整个视口（桌面 / 最大化窗口）时不画描边、不压暗，只显示「整个显示器 · 单击选择」。
+- 纯函数（`src/lib/screenshot.ts`）：`windowAt`（列表最上层在前，返回第一个命中）、`selectionFromClick`（命中窗口返回该矩形，否则整屏）、`isClickGesture`（阈值 4px）、`toViewportRect`（物理 → CSS，不取整）。
+- 性能：hover 只在命中矩形变化时 setState；`0 0 0 9999px` 阴影每帧重绘代价高，靠去重避免同一窗口内反复触发。
+
 ## 3. 平台采集
 
 ### 通用接口
@@ -104,12 +153,13 @@ pub fn capture(rect: &MonitorRect) -> Result<CapturedImage, AppError>;
 - 自定义 scheme + `fetch`/`Blob` 能省 base64，但需要额外注册协议并处理各平台 URL 形式，v1 不做。
 - 上限：单张 PNG 超过 32MB 时返回 `screenshot.too_large`，不进入 IPC。
 - 不做临时文件：取消/关闭只清内存。代价是截图期间多一份 base64 内存（4K 约 3–11MB），窗口关闭即释放。
+- `ScreenshotPayload` 一并携带 `windows` 与 `cursor`：窗口矩形只有几十条，跟图走可以省一次 IPC 往返，也天然和 `shot_id` 对齐；失败时是空数组，前端忽略。
 
 ## 5. IPC
 
 | 命令 | 入参 | 返回 | 说明 |
 |---|---|---|---|
-| `screenshot_payload` | `shot_id` | `{ shot_id, png_base64, width, height }` | 截图窗口按 shot_id 拉取图像 |
+| `screenshot_payload` | `shot_id` | `{ shot_id, png_base64, width, height, windows, cursor }` | 截图窗口按 shot_id 拉取图像与悬停窗口矩形 |
 | `screenshot_ui_ready` | `shot_id` | - | 图像解码完成后通知后端显示窗口 |
 | `screenshot_copy` | `shot_id`, `png_base64` | - | 写剪贴板，成功后关闭窗口 |
 | `screenshot_save` | `shot_id`, `png_base64`, `path` | - | 写文件，成功后关闭窗口 |
@@ -166,6 +216,19 @@ type Shape =
 - 文字导出时按 `fontSize × scale` 重绘，避免高 DPI 模糊。
 - 选区不在撤销栈内：点击选区外重新框选会直接清空已有标注（不可撤销），所以标注开始后要锁定选区。
 
+## 7.1 工具条
+
+独立组件 `src/components/ScreenshotToolbar.tsx`，props 驱动、纯展示，不读主题变量。
+
+- **固定深色玻璃**：`rgba(20, 22, 27, 0.9)` + `backdrop-filter: blur(12px)` + `1px rgba(255,255,255,0.12)` 描边 + 投影，圆角 10px。样式集中写在 `index.css` 的 `.qw-shot-*`，不依赖 `--surface / --text / --border`：主题是浅色时这些 token 在深色工具条上不可读。工具条根节点显式声明 `color`，子元素不再继承主题文字色。
+- **两行布局**：第一行「工具 + 撤销/重做 + 贴图/保存/复制/取消」，第二行「颜色 + 线宽 + 快捷键提示」。全部选项常驻可见，不引入弹出层。
+- **图标用内联 SVG**（1.6 描边），不用 `▭ ◯ ↗ ✎ ▦` 等字形：字形在 Windows 下尺寸与基线不齐，视觉上像缺字体。
+- 当前工具用白色半透明胶囊 + 内描边；「复制」是唯一实心主按钮；保存/贴图是 ghost；取消收成 ✕ 图标。
+- 颜色块 18px，每个块自带内圈高光 + 外圈暗边（黑/白块都能分辨），选中再叠白色双环 + 深色 offset；线宽用真实粗细的横条，选中同样白环。
+- **窄视口**：根节点 `max-width: calc(100vw - 16px)`，第一行允许 `flex-wrap`；高缩放 / 小屏下工具条换行而不是溢出屏幕。
+- **尺寸实测**：组件用 `ResizeObserver` 上报实际宽高，`toolbarPosition` 用实测值；测量完成前回退到 `DEFAULT_TOOLBAR_SIZE`。jsdom 没有 `ResizeObserver`，组件先判存在性再监听；父组件只在尺寸变化时 setState，避免 observer 循环通知。
+- 为什么不用 `bg-[var(--surface)]/95`：Tailwind 3 无法从 `var()` 拆出 alpha，这类 class 不会生成，工具条会整块透明——这是「截图时颜色看不清」的根因。新样式一律用可直接解析的 `rgba()` / 十六进制。
+
 ## 8. 选区
 
 纯函数放 `src/lib/screenshot.ts`，便于单测：
@@ -174,6 +237,7 @@ type Shape =
 - `resizeSelection(selection, handle, delta, bounds, minSize)`：8 个把手，最小 8×8。
 - `moveSelection(selection, delta, bounds)`：移动时整体夹取。
 - `toCropRect(selection, scaleX, scaleY, image)`：按 §2 的取整契约换算。
+- `windowAt(point, windows)` / `selectionFromClick(point, windows, bounds)` / `isClickGesture(start, end)` / `toViewportRect(rect, scaleX, scaleY)`：悬停与单击（§2）。
 - `toolbarPosition(selection, viewport, toolbarSize)`：优先选区下方，放不下放上方，再不行放选区内底部。
 - `defaultFileName(now)`：`Quick-YYYYMMDD-HHmmss.png`。
 
@@ -181,10 +245,12 @@ type Shape =
 
 - `locked = shapes.length > 0 || 文字编辑中`；撤销到空栈后自动解锁。
 - 已锁定且当前是标注工具时，选区外的按下忽略。
-- 只有选择态才允许重新框选；重新框选会清空标注（选区不在撤销栈内）。
+- 选区由拖拽创建时，在同一手势里清空旧标注（选区不在撤销栈内）；标注工具下点击选区外不会重新框选（避免标注坐标与选区错位），要换选区先切回选择工具或清空标注。
+- 未选中时单击与工具无关：先选窗口 / 整屏，再画标注。
 - 拖动 / 缩放选区过程中不渲染工具条与 8 个把手，松手后才出现：否则工具条会跟着拖动抖动，并可能盖住正在调整的选区。
-- 右键 `preventDefault` 掉 WebView 默认菜单；双击选区复制。
+- 右键 `preventDefault` 掉 WebView 默认菜单；双击复制只在「按下时选区已存在」时生效（§2），避免快速重选时静默写剪贴板。
 - 复制 / 保存进行中忽略 `Esc` 与右键：避免「窗口关了但剪贴板已写入」。
+- 未选中时的点击判定见 §2「悬停与点击」：位移 < 4px 选窗口（桌面则整屏），≥ 4px 才进入自由框选。
 
 ## 9. 状态机
 
@@ -232,16 +298,23 @@ Idle → Capturing → Selecting → Idle
 - `bgra_to_rgba` 正常/边界（长度不符）——已实现。
 - base64 解码正常/非法输入——已实现；体积上限只靠常量约束，未单独测试。
 - 状态机 `advance` 表驱动（重复热键、采集期间取消、窗口未显示时 finish、过期 `shot_id`、采集失败）——已实现。
+- 窗口矩形裁剪 `clip_windows_to_monitor`：部分越界、完全越界、负坐标、保持 z-order——已实现。
+- `ScreenshotPayload` IPC 契约：字段集合与前端 fixture 一致——已实现。
 - X11 像素解包：`unpack_pixels` 已抽成只吃数据的纯函数，合成 mask / stride 的单测待补（需 Linux 环境）。
-- 显示器完整矩形与工作区的区分：依赖真机（Windows `rcMonitor` / RandR `MonitorInfo`），只做手测。
+- 平台窗口枚举（`EnumWindows` / `_NET_CLIENT_LIST_STACKING`、DWM 边界、frame extents）：依赖真机，只做手测。
 
 ### 前端
 
 - 选区归一化、夹取、最小尺寸。
 - CSS ↔ 物理坐标换算（缩放 1 / 1.5 / 2，奇数坐标）。
+- 窗口命中 `windowAt`：重叠时取最上层、边界点算命中、列表顺序不被改写。
+- 点击判定 `isClickGesture`（阈值内/外）与 `selectionFromClick`（命中窗口 / 桌面回退整屏 / 部分越界窗口不回退）。
+- 窗口矩形物理 → CSS 换算 `toViewportRect`：往返不丢像素（`toCropRect(toViewportRect(r)) === r`，缩放 1 / 1.5 / 2）。
 - 工具栏位置夹取。
 - 撤销/重做栈。
 - 文件名格式。
+- 工具条组件：点击回调、当前工具/颜色/线宽选中态、`busy` 时动作按钮禁用、jsdom 无 `ResizeObserver` 时不崩。
+- IPC 契约：`ScreenshotPayload` 字段集合。
 - 键盘：Esc、Enter、Ctrl+C、Ctrl+S、Ctrl+Z、工具切换；输入法组合期间不响应。
 
 ### 手测
@@ -249,10 +322,12 @@ Idle → Capturing → Selecting → Idle
 - Windows 11：100% / 150% / 200%，单屏与双屏。
 - **A 屏（2560×1440@150%）截图 → Esc → 光标移到 B 屏（1920×1080@100%）再截图**，覆盖完整、无任务栏残留。
 - 混合 DPI 交替截图，核对选区边缘与导出 PNG 像素一致。
+- 悬停高亮：记事本、Chrome、VS Code、任务栏、桌面空白；单击后选区与高亮框像素一致。
+- 工具条在浅色截图（白底网页）与深色截图（深色 IDE）上文字/颜色块都清晰可辨。
 - 浮层打开时按截图热键，Esc 后焦点回原窗口。
 - 选区中 Alt+Tab、按 `Alt+Q`、点托盘，确认不会叠加浮层或卡死。
 - 记事本、Chrome、VS Code 截图复制/保存；管理员窗口。
-- Linux X11：GNOME / KDE，单屏与双屏。
+- Linux X11：GNOME / KDE，单屏与双屏；悬停高亮含窗口管理器标题栏；面板 / 隐藏窗口不出现在高亮里。
 - Wayland：确认给出明确提示，不崩溃。
 
 ## 13. 依赖
@@ -262,8 +337,8 @@ Idle → Capturing → Selecting → Idle
 | `x11rb = { version = "0.13", features = ["image", "randr"] }` | X11 `GetImage`、RandR 显示器枚举；已在 Cargo.lock 中 |
 | `base64 = "0.23"` | 复用锁文件里已有的 0.23.1，不新增版本 |
 | `tauri-plugin-dialog = "2"` + `@tauri-apps/plugin-dialog` | 另存为对话框；已安装（Rust 2.8.4 / JS 2.9.0） |
-| 无新增 `windows` crate feature | 现有 GDI / HiDpi / WindowsAndMessaging 已覆盖 |
+| 无新增 crate；`windows` 增加 `Win32_Graphics_Dwm` feature | `DwmGetWindowAttribute` 取窗口视觉边界 / cloaked 状态 |
 
 ## 14. 后置
 
-Wayland portal、macOS、贴图、OCR、窗口自动识别、滚动截图、Windows 跨屏选区、橡皮擦/高亮笔、工具栏拖动、自定义协议传输、asset + `crossOrigin` 方案。
+Wayland portal、macOS、贴图、OCR、滚动截图、Windows 跨屏选区、滚轮切换父子窗口、橡皮擦/高亮笔、工具栏拖动、自定义协议传输、asset + `crossOrigin` 方案。

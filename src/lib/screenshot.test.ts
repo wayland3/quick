@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
   defaultFileName,
+  isClickGesture,
   moveSelection,
   normalizeSelection,
   pointInRect,
   resizeSelection,
+  selectionFromClick,
   selectionLabel,
   toCropRect,
+  toViewportRect,
   toolbarPosition,
+  windowAt,
 } from './screenshot';
 
 const bounds = { width: 1920, height: 1080 };
@@ -78,6 +82,94 @@ describe('截图选区', () => {
     expect(pointInRect({ x: 10, y: 10 }, selection)).toBe(true);
     expect(pointInRect({ x: 110, y: 60 }, selection)).toBe(true);
     expect(pointInRect({ x: 111, y: 60 }, selection)).toBe(false);
+  });
+});
+
+describe('悬停窗口命中', () => {
+  // 列表顺序即 z-order：最上层在前
+  const windows = [
+    { x: 100, y: 100, width: 200, height: 150 },
+    { x: 0, y: 0, width: 960, height: 540 },
+  ];
+
+  it('重叠时命中列表里最上层的窗口', () => {
+    expect(windowAt({ x: 150, y: 150 }, windows)).toEqual(windows[0]);
+    expect(windowAt({ x: 50, y: 50 }, windows)).toEqual(windows[1]);
+  });
+
+  it('边界算命中，完全在外返回 null', () => {
+    expect(windowAt({ x: 100, y: 100 }, windows)).toEqual(windows[0]);
+    expect(windowAt({ x: 300, y: 250 }, windows)).toEqual(windows[0]);
+    expect(windowAt({ x: 1000, y: 200 }, windows)).toBeNull();
+  });
+});
+
+describe('单击选区', () => {
+  const bounds = { width: 1920, height: 1080 };
+  const windows = [{ x: 200, y: 120, width: 800, height: 600 }];
+
+  it('命中窗口时直接选中该窗口', () => {
+    expect(selectionFromClick({ x: 300, y: 200 }, windows, bounds)).toEqual({
+      x: 200,
+      y: 120,
+      width: 800,
+      height: 600,
+    });
+  });
+
+  it('桌面空白回退整个显示器', () => {
+    expect(selectionFromClick({ x: 50, y: 50 }, windows, bounds)).toEqual({
+      x: 0,
+      y: 0,
+      width: 1920,
+      height: 1080,
+    });
+  });
+
+  it('窗口超出画面时裁剪到画面内', () => {
+    expect(
+      selectionFromClick({ x: 0, y: 0 }, [{ x: -100, y: -100, width: 300, height: 300 }], bounds),
+    ).toEqual({ x: 0, y: 0, width: 200, height: 200 });
+  });
+
+  it('位移小于阈值算单击，达到阈值算拖拽', () => {
+    expect(isClickGesture({ x: 10, y: 10 }, { x: 12, y: 12 })).toBe(true);
+    expect(isClickGesture({ x: 10, y: 10 }, { x: 13, y: 13 })).toBe(false);
+    expect(isClickGesture({ x: 10, y: 10 }, { x: 10, y: 10 }, 1)).toBe(true);
+  });
+});
+
+describe('窗口矩形换算', () => {
+  it('scale = 1.5 时铺满视口且保留小数', () => {
+    const rect = toViewportRect({ x: 0, y: 0, width: 2560, height: 1440 }, 1.5, 1.5);
+    expect(rect.x).toBe(0);
+    expect(rect.y).toBe(0);
+    expect(rect.width).toBeCloseTo(1706.67, 2);
+    expect(rect.height).toBe(960);
+  });
+
+  it('物理 → CSS → 物理 往返不丢像素', () => {
+    const image = { width: 4000, height: 3000 };
+    const samples = [
+      { x: 100, y: 50, width: 201, height: 101 },
+      { x: 0, y: 0, width: 2560, height: 1440 },
+      { x: 1919, y: 1079, width: 1, height: 1 },
+    ];
+    for (const scale of [1, 1.5, 2]) {
+      for (const rect of samples) {
+        const viewport = toViewportRect(rect, scale, scale);
+        expect(toCropRect(viewport, scale, scale, image)).toEqual(rect);
+      }
+    }
+  });
+
+  it('小数宽度按比例保留', () => {
+    expect(toViewportRect({ x: 0, y: 0, width: 1, height: 1 }, 2, 2)).toEqual({
+      x: 0,
+      y: 0,
+      width: 0.5,
+      height: 0.5,
+    });
   });
 });
 

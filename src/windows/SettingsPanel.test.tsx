@@ -97,7 +97,21 @@ describe('设置窗口命令页', () => {
     vi.mocked(ipc.settingsGet).mockResolvedValue(settings);
   });
 
-  it('添加终端命令时保存名称与模板', async () => {
+  async function openCommandsTab() {
+    render(<SettingsPanel />);
+    await waitFor(() => expect(screen.getByText('常规')).toBeDefined());
+    fireEvent.click(screen.getByText('命令'));
+    await waitFor(() => expect(screen.getByText('终端命令')).toBeDefined());
+  }
+
+  it('初始只有列表和新增入口，不出现输入框', async () => {
+    await openCommandsTab();
+
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.getByRole('button', { name: '新增命令' })).toBeDefined();
+  });
+
+  it('点新增命令后在列表末尾输入并保存', async () => {
     const added = {
       name: 'g c',
       template: 'git add . && git commit -m "${1:-feat}"',
@@ -107,26 +121,270 @@ describe('设置窗口命令页', () => {
       custom_commands: [added],
     });
 
-    render(<SettingsPanel />);
-    await waitFor(() => expect(screen.getByText('常规')).toBeDefined());
+    await openCommandsTab();
 
-    fireEvent.click(screen.getByText('命令'));
-    await waitFor(() => expect(screen.getByText('终端命令')).toBeDefined());
-
-    fireEvent.change(screen.getByPlaceholderText('名称，如 g c'), {
+    fireEvent.click(screen.getByRole('button', { name: '新增命令' }));
+    fireEvent.change(screen.getByLabelText('命令名称'), {
       target: { value: ' g  c ' },
     });
-    fireEvent.change(
-      screen.getByPlaceholderText('执行内容，如 git add . && git commit -m "${1:-feat}"'),
-      { target: { value: 'git add . && git commit -m "${1:-feat}"' } },
-    );
-    fireEvent.click(screen.getByRole('button', { name: '添加命令' }));
+    fireEvent.change(screen.getByLabelText('执行内容'), {
+      target: { value: 'git add . && git commit -m "${1:-feat}"' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
 
     await waitFor(() => {
       expect(ipc.settingsUpdate).toHaveBeenCalledWith({
         custom_commands: [added],
       });
     });
+  });
+
+  it('点编辑后在原行内修改并原位保存', async () => {
+    const existing = [
+      { name: 'g c', template: 'git add . && git commit -m "${1:-feat}"' },
+      { name: 'g p', template: 'git push' },
+    ];
+    const edited = [
+      { name: 'g c', template: 'git status' },
+      existing[1]!,
+    ];
+    vi.mocked(ipc.settingsGet).mockResolvedValue({
+      ...settings,
+      custom_commands: existing,
+    });
+    vi.mocked(ipc.settingsUpdate).mockResolvedValue({
+      ...settings,
+      custom_commands: edited,
+    });
+
+    await openCommandsTab();
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑 g c' }));
+    const templateInput = screen.getByLabelText('执行内容') as HTMLTextAreaElement;
+    expect(templateInput.value).toBe('git add . && git commit -m "${1:-feat}"');
+
+    fireEvent.change(templateInput, { target: { value: 'git status' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      expect(ipc.settingsUpdate).toHaveBeenCalledWith({
+        custom_commands: edited,
+      });
+    });
+  });
+
+  it('取消编辑后回到展示态且不保存', async () => {
+    const existing = [{ name: 'g c', template: 'git status' }];
+    vi.mocked(ipc.settingsGet).mockResolvedValue({
+      ...settings,
+      custom_commands: existing,
+    });
+
+    await openCommandsTab();
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑 g c' }));
+    fireEvent.change(screen.getByLabelText('执行内容'), {
+      target: { value: 'git stash' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+
+    expect(screen.queryByLabelText('执行内容')).toBeNull();
+    expect(screen.getByText('git status')).toBeDefined();
+    expect(ipc.settingsUpdate).not.toHaveBeenCalled();
+  });
+
+  it('Esc 取消行内编辑（焦点在模板框里也生效）', async () => {
+    vi.mocked(ipc.settingsGet).mockResolvedValue({
+      ...settings,
+      custom_commands: [{ name: 'g c', template: 'git status' }],
+    });
+
+    await openCommandsTab();
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑 g c' }));
+    fireEvent.keyDown(screen.getByLabelText('执行内容'), { key: 'Escape' });
+
+    expect(screen.queryByLabelText('命令名称')).toBeNull();
+    expect(ipc.settingsUpdate).not.toHaveBeenCalled();
+  });
+
+  it('校验失败时在该行下方提示且不保存', async () => {
+    vi.mocked(ipc.settingsGet).mockResolvedValue({
+      ...settings,
+      custom_commands: [
+        { name: 'g c', template: 'git status' },
+        { name: 'g p', template: 'git push' },
+      ],
+    });
+
+    await openCommandsTab();
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑 g c' }));
+    fireEvent.change(screen.getByLabelText('命令名称'), {
+      target: { value: 'g p' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    expect(screen.getByText('命令名称重复')).toBeDefined();
+    expect(ipc.settingsUpdate).not.toHaveBeenCalled();
+  });
+
+  it('删除命令时同步保存新列表', async () => {
+    const remaining = [{ name: 'g p', template: 'git push' }];
+    vi.mocked(ipc.settingsGet).mockResolvedValue({
+      ...settings,
+      custom_commands: [
+        { name: 'g c', template: 'git status' },
+        { name: 'g p', template: 'git push' },
+      ],
+    });
+    vi.mocked(ipc.settingsUpdate).mockResolvedValue({
+      ...settings,
+      custom_commands: remaining,
+    });
+
+    await openCommandsTab();
+
+    fireEvent.click(screen.getByRole('button', { name: '删除 g c' }));
+
+    await waitFor(() => {
+      expect(ipc.settingsUpdate).toHaveBeenCalledWith({
+        custom_commands: remaining,
+      });
+    });
+  });
+
+  it('删除其他行时取消正在编辑的行', async () => {
+    const remaining = [{ name: 'g c', template: 'git status' }];
+    vi.mocked(ipc.settingsGet).mockResolvedValue({
+      ...settings,
+      custom_commands: [
+        { name: 'g c', template: 'git status' },
+        { name: 'g p', template: 'git push' },
+      ],
+    });
+    vi.mocked(ipc.settingsUpdate).mockResolvedValue({
+      ...settings,
+      custom_commands: remaining,
+    });
+
+    await openCommandsTab();
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑 g c' }));
+    fireEvent.click(screen.getByRole('button', { name: '删除 g p' }));
+
+    await waitFor(() => {
+      expect(ipc.settingsUpdate).toHaveBeenCalledWith({
+        custom_commands: remaining,
+      });
+    });
+    expect(screen.queryByLabelText('命令名称')).toBeNull();
+  });
+
+  it('Ctrl+Enter 在名称输入框内直接保存', async () => {
+    const added = { name: 'g m', template: 'git merge "$1"' };
+    vi.mocked(ipc.settingsUpdate).mockResolvedValue({
+      ...settings,
+      custom_commands: [added],
+    });
+
+    await openCommandsTab();
+
+    fireEvent.click(screen.getByRole('button', { name: '新增命令' }));
+    fireEvent.change(screen.getByLabelText('命令名称'), {
+      target: { value: 'g m' },
+    });
+    fireEvent.change(screen.getByLabelText('执行内容'), {
+      target: { value: 'git merge "$1"' },
+    });
+    fireEvent.keyDown(screen.getByLabelText('命令名称'), {
+      key: 'Enter',
+      ctrlKey: true,
+    });
+
+    await waitFor(() => {
+      expect(ipc.settingsUpdate).toHaveBeenCalledWith({
+        custom_commands: [added],
+      });
+    });
+  });
+
+  it('达到 50 条时禁用新增命令', async () => {
+    const full = Array.from({ length: 50 }, (_, index) => ({
+      name: `g${index}`,
+      template: 'git status',
+    }));
+    vi.mocked(ipc.settingsGet).mockResolvedValue({
+      ...settings,
+      custom_commands: full,
+    });
+
+    await openCommandsTab();
+
+    expect(screen.getByText('50 / 50')).toBeDefined();
+    expect(
+      (screen.getByRole('button', { name: '新增命令' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+  });
+
+  it('保存失败时保留草稿并在行内显示后端错误', async () => {
+    vi.mocked(ipc.settingsGet).mockResolvedValue({
+      ...settings,
+      custom_commands: [{ name: 'g c', template: 'git status' }],
+    });
+    vi.mocked(ipc.settingsUpdate).mockRejectedValue(
+      new Error('保存失败：命令名称冲突'),
+    );
+
+    await openCommandsTab();
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑 g c' }));
+    fireEvent.change(screen.getByLabelText('执行内容'), {
+      target: { value: 'git stash' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      // 顶部横幅与行内各显示一次
+      expect(screen.getAllByText('保存失败：命令名称冲突').length).toBe(2);
+    });
+    expect(
+      (screen.getByLabelText('执行内容') as HTMLTextAreaElement).value,
+    ).toBe('git stash');
+  });
+
+  it('保存中锁定输入，避免请求期间继续键入被丢弃', async () => {
+    let resolveUpdate: ((value: Settings) => void) | undefined;
+    const current = [{ name: 'g c', template: 'git status' }];
+    vi.mocked(ipc.settingsGet).mockResolvedValue({
+      ...settings,
+      custom_commands: current,
+    });
+    vi.mocked(ipc.settingsUpdate).mockImplementation(
+      () =>
+        new Promise<Settings>((resolve) => {
+          resolveUpdate = resolve;
+        }),
+    );
+
+    await openCommandsTab();
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑 g c' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(ipc.settingsUpdate).toHaveBeenCalled());
+    const nameInput = screen.getByLabelText('命令名称') as HTMLInputElement;
+    const templateInput = screen.getByLabelText('执行内容') as HTMLTextAreaElement;
+    expect(nameInput.disabled).toBe(true);
+    expect(templateInput.disabled).toBe(true);
+    expect(screen.getByText('保存中…')).toBeDefined();
+
+    await act(async () => {
+      resolveUpdate?.({ ...settings, custom_commands: current });
+    });
+
+    await waitFor(() => expect(screen.queryByLabelText('命令名称')).toBeNull());
   });
 
   it('首次写入命令 PATH 后提示重开终端', async () => {

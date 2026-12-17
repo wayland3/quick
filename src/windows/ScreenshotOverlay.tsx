@@ -6,18 +6,27 @@ import type { ScreenshotPayload } from '../lib/ipc';
 import {
   MIN_SELECTION_SIZE,
   defaultFileName,
+  isClickGesture,
   moveSelection,
   normalizeSelection,
   pointInRect,
   resizeSelection,
+  selectionFromClick,
   selectionLabel,
   toCropRect,
+  toViewportRect,
   toolbarPosition,
+  windowAt,
 } from '../lib/screenshot';
 import type { Point, Rect, ResizeHandle, Size } from '../lib/screenshot';
 import type { CropRect } from '../lib/screenshot';
-
-type Tool = 'select' | 'rect' | 'ellipse' | 'arrow' | 'pen' | 'text' | 'mosaic';
+import {
+  DEFAULT_SCREENSHOT_COLOR,
+  DEFAULT_SCREENSHOT_STROKE,
+  DEFAULT_TOOLBAR_SIZE,
+  ScreenshotToolbar,
+} from '../components/ScreenshotToolbar';
+import type { Tool } from '../components/ScreenshotToolbar';
 
 interface ShapeBase {
   id: number;
@@ -34,37 +43,17 @@ type Shape =
   | (ShapeBase & { kind: 'mosaic'; cells: Point[] });
 
 type Drag =
+  /** 按下但还没超过单击阈值：松开选窗口，拖动转框选 */
+  | { kind: 'press'; start: Point }
   | { kind: 'new'; start: Point }
   | { kind: 'move'; start: Point; origin: Rect }
   | { kind: 'resize'; start: Point; origin: Rect; handle: ResizeHandle }
   | { kind: 'shape'; start: Point };
 
-const COLORS = [
-  '#ef4444',
-  '#f97316',
-  '#eab308',
-  '#22c55e',
-  '#3b82f6',
-  '#a855f7',
-  '#111827',
-  '#f9fafb',
-];
-
-const WIDTHS = [2, 4, 6];
 const MOSAIC_BLOCK = 12;
 const TEXT_FONT_SIZE = 16;
 /** 撤销栈上限（与产品文档一致） */
 const MAX_UNDO = 50;
-
-const TOOLS: Array<{ id: Tool; label: string; title: string }> = [
-  { id: 'select', label: '↖', title: '选择 (V)' },
-  { id: 'rect', label: '▭', title: '矩形 (R)' },
-  { id: 'ellipse', label: '◯', title: '椭圆 (E)' },
-  { id: 'arrow', label: '↗', title: '箭头 (A)' },
-  { id: 'pen', label: '✎', title: '画笔 (P)' },
-  { id: 'text', label: 'T', title: '文字 (T)' },
-  { id: 'mosaic', label: '▦', title: '马赛克 (M)' },
-];
 
 const TOOL_KEYS: Record<string, Tool> = {
   v: 'select',
@@ -266,6 +255,17 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '操作失败，请稍后重试';
 }
 
+/** 截图时间点的窗口矩形（物理像素）→ 视口 CSS px */
+function hoverWindowsInViewport(
+  payload: ScreenshotPayload,
+  width: number,
+  height: number,
+): Rect[] {
+  const scaleX = payload.width / Math.max(1, width);
+  const scaleY = payload.height / Math.max(1, height);
+  return payload.windows.map((rect) => toViewportRect(rect, scaleX, scaleY));
+}
+
 export function ScreenshotOverlay() {
   const [shot, setShot] = useState<ScreenshotPayload | null>(null);
   const [src, setSrc] = useState('');
@@ -273,14 +273,16 @@ export function ScreenshotOverlay() {
   const [toast, setToast] = useState('');
   const [selection, setSelection] = useState<Rect | null>(null);
   const [tool, setTool] = useState<Tool>('select');
-  const [color, setColor] = useState<string>(COLORS[0] ?? '#ef4444');
-  const [stroke, setStroke] = useState<number>(WIDTHS[1] ?? 4);
+  const [color, setColor] = useState<string>(DEFAULT_SCREENSHOT_COLOR);
+  const [stroke, setStroke] = useState<number>(DEFAULT_SCREENSHOT_STROKE);
   const [shapes, setShapes] = useState<Shape[]>([]);
   const [redoStack, setRedoStack] = useState<Shape[]>([]);
   const [draft, setDraft] = useState<Shape | null>(null);
   const [textDraft, setTextDraft] = useState<{ x: number; y: number; value: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [hover, setHover] = useState<Rect | null>(null);
+  const [toolbarSize, setToolbarSize] = useState<Size>(DEFAULT_TOOLBAR_SIZE);
   const [viewport, setViewport] = useState<Size>(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
@@ -294,7 +296,11 @@ export function ScreenshotOverlay() {
   const shapesRef = useRef<Shape[]>([]);
   const selectionRef = useRef<Rect | null>(null);
   const shotRef = useRef<ScreenshotPayload | null>(null);
+  const hoverRef = useRef<Rect | null>(null);
+  const hoverWindowsRef = useRef<Rect[]>([]);
   const busyRef = useRef(false);
+  /** 本次手势是否从已有选区内部按下：双击复制只在这种情况下生效 */
+  const selectionGestureRef = useRef<'new' | 'existing'>('new');
   // 马赛克缩小图按「截图 + 视口尺寸」缓存，涂抹时不再每帧重算
   const mosaicCacheRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
 
@@ -362,6 +368,36 @@ export function ScreenshotOverlay() {
     setDraft(next);
   }, []);
 
+  /** 悬停高亮去重：同一窗口内移动不触发重绘 */
+  const setHoverRect = useCallback((next: Rect | null) => {
+    const prev = hoverRef.current;
+    if (prev === next) return;
+    if (
+      prev &&
+      next &&
+      prev.x === next.x &&
+      prev.y === next.y &&
+      prev.width === next.width &&
+      prev.height === next.height
+    ) {
+      return;
+    }
+    hoverRef.current = next;
+    setHover(next);
+  }, []);
+
+  /** 命中光标下的窗口；桌面空白回退整个显示器 */
+  const hoverAt = useCallback(
+    (point: Point): Rect =>
+      windowAt(point, hoverWindowsRef.current) ?? {
+        x: 0,
+        y: 0,
+        width: viewport.width,
+        height: viewport.height,
+      },
+    [viewport.width, viewport.height],
+  );
+
   const resetInteraction = useCallback(() => {
     setSelection(null);
     selectionRef.current = null;
@@ -371,7 +407,14 @@ export function ScreenshotOverlay() {
     setTextDraft(null);
     setTool('select');
     setError('');
-  }, [setDraftShape]);
+    setHoverRect(null);
+  }, [setDraftShape, setHoverRect]);
+
+  const handleToolbarSize = useCallback((size: Size) => {
+    setToolbarSize((prev) =>
+      prev.width === size.width && prev.height === size.height ? prev : size,
+    );
+  }, []);
 
   // 加载当前截图：事件可能早于监听器，挂载后主动拉一次
   useEffect(() => {
@@ -383,7 +426,24 @@ export function ScreenshotOverlay() {
       shotIdRef.current = payload.shot_id;
       setShot(payload);
       setSrc(`data:image/png;base64,${payload.png_base64}`);
+
+      // 窗口矩形与光标种子都按视口换算；图像铺满视口，两者比例一致
+      const width = Math.max(1, window.innerWidth);
+      const height = Math.max(1, window.innerHeight);
+      const windows = hoverWindowsInViewport(payload, width, height);
+      hoverWindowsRef.current = windows;
+
       resetInteraction();
+
+      const scaleX = payload.width / width;
+      const scaleY = payload.height / height;
+      const hit = payload.cursor
+        ? windowAt(
+            { x: payload.cursor.x / scaleX, y: payload.cursor.y / scaleY },
+            windows,
+          )
+        : null;
+      setHoverRect(hit ?? { x: 0, y: 0, width, height });
     };
 
     ipc.screenshotPayload(0).then(apply).catch((reason) => setError(errorMessage(reason)));
@@ -401,13 +461,24 @@ export function ScreenshotOverlay() {
       disposed = true;
       unlisten.then((fn) => fn());
     };
-  }, [resetInteraction]);
+  }, [resetInteraction, setHoverRect]);
 
   useEffect(() => {
     const onResize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  // 视口 / 截图变化时重算窗口矩形；悬停位置在下次鼠标移动时自然修正
+  useEffect(() => {
+    const currentShot = shotRef.current;
+    if (!currentShot) return;
+    hoverWindowsRef.current = hoverWindowsInViewport(
+      currentShot,
+      Math.max(1, viewport.width),
+      Math.max(1, viewport.height),
+    );
+  }, [shot, viewport.width, viewport.height]);
 
   // 图像解码完成后再让后端显示窗口
   useEffect(() => {
@@ -675,25 +746,32 @@ export function ScreenshotOverlay() {
       if (selection && pointInRect(point, selection)) {
         // 已开始标注：选区锁定，避免标注与选区错位
         if (shapesRef.current.length > 0 || textDraft) return;
+        selectionGestureRef.current = 'existing';
         dragRef.current = { kind: 'move', start: point, origin: selection };
-      } else {
-        const nextShapes: Shape[] = [];
-        shapesRef.current = nextShapes;
-        setShapes(nextShapes);
-        setRedoStack([]);
-        setDraftShape(null);
-        setTextDraft(null);
-        const rect = { x: point.x, y: point.y, width: 0, height: 0 };
-        selectionRef.current = rect;
-        setSelection(rect);
-        dragRef.current = { kind: 'new', start: point };
+        event.currentTarget.setPointerCapture(event.pointerId);
+        setDragging(true);
+        return;
       }
+
+      // 未选中 / 点击选区外：先按单击处理，位移超过阈值再升级为框选
+      const nextShapes: Shape[] = [];
+      shapesRef.current = nextShapes;
+      setShapes(nextShapes);
+      setRedoStack([]);
+      setDraftShape(null);
+      setTextDraft(null);
+      selectionRef.current = null;
+      setSelection(null);
+      selectionGestureRef.current = 'new';
+      setHoverRect(hoverAt(point));
+      dragRef.current = { kind: 'press', start: point };
       event.currentTarget.setPointerCapture(event.pointerId);
-      setDragging(true);
       return;
     }
 
     if (!selection || !pointInRect(point, selection)) return;
+
+    selectionGestureRef.current = 'existing';
 
     if (tool === 'text') {
       setTextDraft({ x: point.x, y: point.y, value: '' });
@@ -709,9 +787,28 @@ export function ScreenshotOverlay() {
   };
 
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag) return;
     const point = { x: event.clientX, y: event.clientY };
+    const drag = dragRef.current;
+
+    if (!drag) {
+      // 未选区时高亮光标下的窗口（同一窗口内移动由 setHoverRect 去重）
+      if (!selectionRef.current) setHoverRect(hoverAt(point));
+      return;
+    }
+
+    if (drag.kind === 'press') {
+      if (isClickGesture(drag.start, point)) {
+        setHoverRect(hoverAt(point));
+        return;
+      }
+      setHoverRect(null);
+      const rect = normalizeSelection(drag.start, point, viewport);
+      selectionRef.current = rect;
+      setSelection(rect);
+      dragRef.current = { kind: 'new', start: drag.start };
+      setDragging(true);
+      return;
+    }
 
     if (drag.kind === 'new') {
       const rect = normalizeSelection(drag.start, point, viewport);
@@ -747,16 +844,24 @@ export function ScreenshotOverlay() {
     dragRef.current = null;
     setDragging(false);
     if (!drag) return;
+    const point = { x: event.clientX, y: event.clientY };
+
+    if (drag.kind === 'press') {
+      const rect = selectionFromClick(point, hoverWindowsRef.current, viewport);
+      selectionRef.current = rect;
+      setSelection(rect);
+      setHoverRect(null);
+      return;
+    }
 
     if (drag.kind === 'new') {
-      const rect = normalizeSelection(
-        drag.start,
-        { x: event.clientX, y: event.clientY },
-        viewport,
-      );
+      const rect = normalizeSelection(drag.start, point, viewport);
       if (rect.width < MIN_SELECTION_SIZE || rect.height < MIN_SELECTION_SIZE) {
-        selectionRef.current = null;
-        setSelection(null);
+        // 4–8px 的抖动按单击处理，避免「点了但什么都没发生」
+        const fallback = selectionFromClick(drag.start, hoverWindowsRef.current, viewport);
+        selectionRef.current = fallback;
+        setSelection(fallback);
+        setHoverRect(null);
       } else {
         selectionRef.current = rect;
         setSelection(rect);
@@ -794,14 +899,24 @@ export function ScreenshotOverlay() {
     dragRef.current = null;
     setDraftShape(null);
     setDragging(false);
+    if (!selectionRef.current) setHoverRect(null);
   };
 
   const locked = shapes.length > 0 || textDraft !== null;
-  const toolbar = selection
-    ? toolbarPosition(selection, viewport, { width: 620, height: 84 })
-    : null;
+  const toolbar = selection ? toolbarPosition(selection, viewport, toolbarSize) : null;
   const scaleX = shot ? shot.width / (imgRef.current?.clientWidth || viewport.width) : 1;
   const scaleY = shot ? shot.height / (imgRef.current?.clientHeight || viewport.height) : 1;
+  const hoverIsFullMonitor =
+    !!hover && hover.x <= 0 && hover.y <= 0 &&
+    hover.width >= viewport.width && hover.height >= viewport.height;
+  const hoverLabelLeft = hover
+    ? Math.min(Math.max(hover.x, 8), Math.max(8, viewport.width - 200))
+    : 0;
+  const hoverLabelTop = hover
+    ? hover.y >= 24
+      ? hover.y - 24
+      : Math.min(hover.y + 8, Math.max(8, viewport.height - 24))
+    : 0;
 
   return (
     <div
@@ -812,7 +927,11 @@ export function ScreenshotOverlay() {
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerCancel}
       onDoubleClick={() => {
-        if (selectionRef.current && !textDraft) void copy();
+        // 只有「按下时选区已存在」的两次点击才复制：
+        // 快速点 A 再点 B（重选）不应静默写剪贴板
+        if (selectionRef.current && !textDraft && selectionGestureRef.current === 'existing') {
+          void copy();
+        }
       }}
       onContextMenu={(event) => {
         event.preventDefault();
@@ -831,7 +950,37 @@ export function ScreenshotOverlay() {
         />
       ) : null}
 
-      {!selection ? <div className="pointer-events-none absolute inset-0 bg-black/30" /> : null}
+      {!selection && hover ? (
+        <>
+          {!hoverIsFullMonitor ? (
+            <div
+              className="pointer-events-none absolute border border-white/90"
+              style={{
+                left: hover.x,
+                top: hover.y,
+                width: hover.width,
+                height: hover.height,
+                boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.45)',
+              }}
+            />
+          ) : null}
+          <div
+            className="pointer-events-none absolute rounded-sm bg-black/70 px-2 py-1 text-[11px] text-white"
+            style={{
+              left: hoverLabelLeft,
+              top: hoverLabelTop,
+              fontVariantNumeric: 'tabular-nums',
+            }}
+          >
+            {hoverIsFullMonitor ? '整个显示器' : selectionLabel(hover, scaleX, scaleY)}
+            <span className="ml-1 text-white/55">单击选择</span>
+          </div>
+        </>
+      ) : null}
+
+      {!selection && !hover ? (
+        <div className="pointer-events-none absolute inset-0 bg-black/30" />
+      ) : null}
 
       {selection ? (
         <>
@@ -900,112 +1049,31 @@ export function ScreenshotOverlay() {
       ) : null}
 
       {selection && toolbar && !dragging ? (
-        <div
-          className="absolute z-20 flex w-[620px] flex-col rounded-md border border-[var(--border)] bg-[var(--surface)]/95 text-[var(--text)] shadow-lg backdrop-blur"
-          style={{ left: toolbar.x, top: toolbar.y }}
-          onPointerDown={(event) => event.stopPropagation()}
-          onPointerUp={(event) => event.stopPropagation()}
-        >
-          <div className="flex items-center gap-1 px-2 pt-1">
-            {TOOLS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                title={item.title}
-                onClick={() => setTool(item.id)}
-                className={
-                  tool === item.id
-                    ? 'flex h-7 w-7 items-center justify-center rounded-sm bg-[var(--accent)] text-sm text-white'
-                    : 'flex h-7 w-7 items-center justify-center rounded-sm text-sm hover:bg-[var(--surface-active)]'
-                }
-              >
-                {item.label}
-              </button>
-            ))}
-            <span className="mx-1 h-5 w-px bg-[var(--border)]" />
-            <button type="button" title="撤销 (Ctrl+Z)" onClick={undo} className="flex h-7 w-7 items-center justify-center rounded-sm text-sm hover:bg-[var(--surface-active)]">
-              ↶
-            </button>
-            <button type="button" title="重做 (Ctrl+Shift+Z)" onClick={redo} className="flex h-7 w-7 items-center justify-center rounded-sm text-sm hover:bg-[var(--surface-active)]">
-              ↷
-            </button>
-            <span className="mx-1 h-5 w-px bg-[var(--border)]" />
-            <button
-              type="button"
-              onClick={() => void pin()}
-              disabled={busy}
-              className="ml-auto rounded-sm border border-[var(--border)] px-3 py-1 text-xs hover:bg-[var(--surface-active)] disabled:opacity-50"
-            >
-              贴图
-            </button>
-            <button
-              type="button"
-              onClick={() => void save()}
-              disabled={busy}
-              className="rounded-sm border border-[var(--border)] px-3 py-1 text-xs hover:bg-[var(--surface-active)] disabled:opacity-50"
-            >
-              保存
-            </button>
-            <button
-              type="button"
-              onClick={() => void copy()}
-              disabled={busy}
-              className="rounded-sm bg-[var(--accent)] px-3 py-1 text-xs text-white disabled:opacity-50"
-            >
-              复制
-            </button>
-            <button type="button" onClick={cancel} className="rounded-sm px-3 py-1 text-xs hover:bg-[var(--surface-active)]">
-              取消
-            </button>
-          </div>
-          <div className="flex items-center gap-2 px-2 pb-1 pt-1">
-            <div className="flex items-center gap-1">
-              {COLORS.map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  title={item}
-                  onClick={() => setColor(item)}
-                  className={
-                    color === item
-                      ? 'h-4 w-4 rounded-full border-2 border-[var(--accent)]'
-                      : 'h-4 w-4 rounded-full border border-black/20'
-                  }
-                  style={{ backgroundColor: item }}
-                />
-              ))}
-            </div>
-            <span className="mx-1 h-4 w-px bg-[var(--border)]" />
-            <div className="flex items-center gap-1">
-              {WIDTHS.map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  title={`${item}px`}
-                  onClick={() => setStroke(item)}
-                  className={
-                    stroke === item
-                      ? 'flex h-5 w-6 items-center justify-center rounded-sm bg-[var(--accent)]'
-                      : 'flex h-5 w-6 items-center justify-center rounded-sm hover:bg-[var(--surface-active)]'
-                  }
-                >
-                  <span
-                    className="block w-4 rounded-full"
-                    style={{ height: item, backgroundColor: stroke === item ? '#fff' : 'currentColor' }}
-                  />
-                </button>
-              ))}
-            </div>
-            <span className="ml-auto text-[11px] text-[var(--text-muted)]">
-              Enter 复制 · Ctrl+S 保存 · Esc 取消
-            </span>
-          </div>
+        <div className="absolute z-20" style={{ left: toolbar.x, top: toolbar.y }}>
+          <ScreenshotToolbar
+            tool={tool}
+            color={color}
+            stroke={stroke}
+            busy={busy}
+            canUndo={shapes.length > 0}
+            canRedo={redoStack.length > 0}
+            onSelectTool={setTool}
+            onSelectColor={setColor}
+            onSelectStroke={setStroke}
+            onUndo={undo}
+            onRedo={redo}
+            onPin={() => void pin()}
+            onSave={() => void save()}
+            onCopy={() => void copy()}
+            onCancel={cancel}
+            onSize={handleToolbarSize}
+          />
         </div>
       ) : null}
 
       {!selection ? (
         <div className="pointer-events-none absolute left-1/2 top-6 -translate-x-1/2 rounded bg-black/60 px-3 py-1 text-xs text-white">
-          拖拽选择区域 · Esc 取消
+          移动高亮窗口 · 单击选中 · 拖拽框选 · Esc 取消
         </div>
       ) : null}
 

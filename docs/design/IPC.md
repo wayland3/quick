@@ -9,7 +9,7 @@
 
 | 命令 | 入参 | 返回 | 说明 |
 |---|---|---|---|
-| `screenshot_payload` | `shot_id`（0 = 当前） | `{ shot_id, png_base64, width, height }` | 截图窗口按 shot_id 拉取图像 |
+| `screenshot_payload` | `shot_id`（0 = 当前） | `{ shot_id, png_base64, width, height, windows, cursor }` | 截图窗口按 shot_id 拉取图像与悬停窗口矩形 |
 | `screenshot_ui_ready` | `shot_id` | - | 图像就绪后，后端显示并聚焦窗口 |
 | `screenshot_copy` | `shot_id`, `png_base64` | - | 写剪贴板；成功后关闭窗口 |
 | `screenshot_save` | `shot_id`, `png_base64`, `path` | - | 写 PNG 文件；成功后关闭窗口 |
@@ -19,6 +19,8 @@
 事件：`screenshot://armed({ shot_id })` 用 `emit_to("screenshot", …)` 只发给截图窗口；窗口首次创建可能错过事件，挂载后主动调 `screenshot_payload` 拉当前图，重复 shot_id 忽略。
 
 `png_base64` 是前端 `canvas.toDataURL('image/png')` 去掉 Data URL 前缀后的内容。4K 截图通常 3–11MB，v1 走 JSON IPC；后续可改为自定义协议（显式 CORS）或分块传输。
+
+`windows` 是截图时刻显示器内的顶层窗口矩形（相对显示器左上角、物理像素，最上层在前），`cursor` 是同一时刻的光标位置；后端枚举失败时为空数组 / `null`，前端降级为纯拖拽。字段集合由 `src/lib/contract/ScreenshotPayload.keys.json` 双向校验。
 
 ### 贴图
 

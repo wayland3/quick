@@ -134,6 +134,10 @@
 
 交叉评审：GLM-5.3（2026-12-17）PASS（L2，1 轮）。评审 NONBLOCK 已修复；Linux bash/zsh 手测列入发布测试。
 
+**实现备注（2026-12-17）**：命令页交互改为行内编辑 + 列表末尾「新增命令」，去掉常驻底部表单；校验与列表更新抽到 `src/lib/commands.ts` 并补纯函数测试。前端校验补齐 Windows 设备名与模板 UTF-8 字节上限；保存等待后端结果，失败保留草稿。
+
+交叉评审：general（2026-12-17）PASS（L1，2 轮，第 1 轮 FAIL 修复 3 条 BLOCKER），详见 `docs/reviews/T-705-commands-inline-edit.md`。
+
 ### T-706 桌面快捷方式纳入应用索引
 
 **状态**：✅ 已完成
@@ -150,6 +154,46 @@
 
 **验收**
 
-- 桌面 `.lnk` 指向存在的 `.exe` 时进入索引
-- 同目标开始菜单与桌面同时存在时显示开始菜单名，桌面名可搜索
 - `npm run verify` 全绿
+
+### T-707 截图：窗口悬停高亮 / 单击选窗口 / 工具条重设计
+
+**状态**：🚧 实现完成，待真机手测
+
+**问题**
+
+- 未拖框时整屏压暗 30%，画面发灰；单击落空，无法快速截单个窗口。
+- 工具条用 `bg-[var(--surface)]/95`：Tailwind 3 无法给 `var()` 叠加透明度，class 不生成 → 工具条整块透明；文字/边框复用主题 token，压在任意截图上都读不清；尺寸硬编码 620×84。
+
+**范围**
+
+- 未选中时悬停高亮光标下顶层窗口（其余压暗 45%），单击选中；桌面空白选中整屏。
+- 窗口矩形在采集同一时刻枚举（Windows `EnumWindows` + DWM 视觉边界；X11 `_NET_CLIENT_LIST_STACKING` + `_NET_FRAME_EXTENTS`），裁剪到显示器后随 `screenshot_payload` 下发。
+- 单击 / 拖拽阈值 4px；4–8px 抖动回退到起点窗口；双击复制只在「按下时选区已存在」时生效。
+- 工具条重设计：深色玻璃两行布局、内联 SVG 图标、`ResizeObserver` 实测尺寸、颜色/线宽选中态在深浅截图上都可读。
+
+**切片**
+
+1. [x] **T-707a 后端窗口枚举 + payload**
+   - `platform/screenshot.rs`（Windows + X11）、`clip_windows_to_monitor` 纯函数与单测、`ScreenshotPayload` 契约
+2. [x] **T-707b 前端悬停 + 单击选窗口**
+   - `windowAt` / `selectionFromClick` / `isClickGesture` / `toViewportRect` 纯函数与单测
+   - 悬停聚光、首帧光标种子、手势门控
+3. [x] **T-707c 工具条重构**
+   - `components/ScreenshotToolbar.tsx` + `.qw-shot-*` 样式 + 组件测试
+4. [x] **T-707d 文档与 verify**
+   - product / design / IPC / RELEASE-TEST 同步；`npm run verify` 全绿（172 前端 + 331 Rust）
+5. [ ] **T-707e 真机手测**
+   - Windows 100% / 150% / 200%，单击窗口 / 桌面整屏 / 拖拽框选
+   - 工具条在白色与深色截图上可读；快速点两个窗口不触发复制
+   - Linux X11：窗口高亮含标题栏，任务栏 / 隐藏窗口行为正确
+
+**验收**
+
+- 悬停高亮、单击选中、桌面整屏、拖拽框选互不冲突
+- 150% 缩放下高亮框 / 选区 / 导出 PNG 像素一致
+- 快速点两个窗口不会静默复制
+- 工具条在白色与深色截图上都清晰；窄屏不溢出
+- Windows `npm run verify` 全绿；Linux X11 窗口枚举真机手测通过
+
+交叉评审：设计由本会话模型产出（2026-12-17），只读评审代理结论 PASS WITH CHANGES；已修正单击/工具规则矛盾、双击意外复制、4–8px 死区、前端重复 8px 单位阈值、`toViewportRect` 取整导致的 1px 偏差，并补 `ScreenshotPayload` IPC 契约测试。

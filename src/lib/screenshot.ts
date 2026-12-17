@@ -29,6 +29,9 @@ export type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 /** 选区最小尺寸（CSS px） */
 export const MIN_SELECTION_SIZE = 8;
 
+/** 按下后位移小于该阈值视为单击（CSS px）；≥ 阈值才算框选 */
+export const CLICK_MOVE_THRESHOLD = 4;
+
 function clamp(value: number, min: number, max: number): number {
   if (max < min) return min;
   return Math.min(Math.max(value, min), max);
@@ -135,6 +138,60 @@ export function pointInRect(point: Point, rect: Rect): boolean {
     point.y >= rect.y &&
     point.y <= rect.y + rect.height
   );
+}
+
+/**
+ * 命中测试：`windows` 已按最上层在前排序，返回第一个包含该点的矩形
+ *
+ * 用于截图悬停高亮 —— 坐标必须是同一空间（都是 CSS px 或都是物理 px）。
+ */
+export function windowAt(point: Point, windows: Rect[]): Rect | null {
+  for (const rect of windows) {
+    if (pointInRect(point, rect)) return rect;
+  }
+  return null;
+}
+
+/**
+ * 单击选区：命中窗口取窗口矩形；桌面空白回退整个显示器
+ *
+ * 单击与拖拽的判定在调用方完成（见 `isClickGesture`）。后端已按显示器裁剪过
+ * 窗口矩形，这里只做防御性收敛，不用最小选区阈值（物理/CSS 单位不同）。
+ */
+export function selectionFromClick(point: Point, windows: Rect[], bounds: Size): Rect {
+  const hit = windowAt(point, windows);
+  if (hit) {
+    const rect = normalizeSelection(
+      { x: hit.x, y: hit.y },
+      { x: hit.x + hit.width, y: hit.y + hit.height },
+      bounds,
+    );
+    if (rect.width >= 1 && rect.height >= 1) return rect;
+  }
+  return { x: 0, y: 0, width: bounds.width, height: bounds.height };
+}
+
+/** 按下到抬起的位移是否仍在单击阈值内 */
+export function isClickGesture(
+  start: Point,
+  end: Point,
+  threshold = CLICK_MOVE_THRESHOLD,
+): boolean {
+  return Math.hypot(end.x - start.x, end.y - start.y) < threshold;
+}
+
+/**
+ * 物理像素矩形 → 视口 CSS px；与 `toCropRect` 用同一比例
+ *
+ * 不做取整：往返换算必须精确，否则「高亮框 / 选区 / 导出 PNG」会差 1px。
+ */
+export function toViewportRect(rect: Rect, scaleX: number, scaleY: number): Rect {
+  return {
+    x: rect.x / scaleX,
+    y: rect.y / scaleY,
+    width: rect.width / scaleX,
+    height: rect.height / scaleY,
+  };
 }
 
 /** 工具栏位置：优先选区下方，放不下放上方，再不行放进选区底部 */

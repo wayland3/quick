@@ -730,3 +730,252 @@ code,
   color: var(--danger);
   font-size: 12px;
 }
+
+/*
+ * 截图工具条
+ *
+ * 固定深色玻璃：截图窗口压着任意画面，不能复用应用主题的 --surface / --text，
+ * 浅色主题下深色文字叠在图片上不可读。所有颜色写成可直接解析的 rgba()/hex。
+ * 不要用 Tailwind 的 bg-[var(--x)]/95：Tailwind 3 无法给 var() 叠加透明度，
+ * class 不会生成，工具条会整块透明（历史 bug）。
+ */
+.qw-shot-toolbar {
+  --qw-shot-border: rgba(255, 255, 255, 0.12);
+  --qw-shot-text: rgba(242, 245, 250, 0.92);
+  --qw-shot-muted: rgba(242, 245, 250, 0.5);
+  --qw-shot-hover: rgba(255, 255, 255, 0.1);
+  --qw-shot-active: rgba(255, 255, 255, 0.16);
+  --qw-shot-accent: #2f7bff;
+
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: calc(100vw - 16px);
+  padding: 6px 8px;
+  border: 1px solid var(--qw-shot-border);
+  border-radius: 10px;
+  background: rgba(20, 22, 27, 0.9);
+  color: var(--qw-shot-text);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.45),
+    0 2px 8px rgba(0, 0, 0, 0.3);
+  backdrop-filter: blur(12px) saturate(120%);
+  -webkit-backdrop-filter: blur(12px) saturate(120%);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.qw-shot-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 窄视口（高缩放 / 小屏）第一行允许换行，避免工具条右侧溢出 */
+.qw-shot-row--main {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.qw-shot-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.qw-shot-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 2px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.qw-shot-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding-left: 8px;
+}
+
+.qw-shot-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.qw-shot-button:hover {
+  background: var(--qw-shot-hover);
+}
+
+.qw-shot-button[aria-pressed='true'] {
+  background: var(--qw-shot-active);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
+}
+
+.qw-shot-button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.qw-shot-button:disabled:hover {
+  background: transparent;
+}
+
+.qw-shot-button--close {
+  margin-left: 2px;
+  color: var(--qw-shot-muted);
+}
+
+.qw-shot-button--close:hover {
+  background: rgba(255, 86, 86, 0.18);
+  color: var(--qw-shot-text);
+}
+
+.qw-shot-icon {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.qw-shot-action {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  font-family: inherit;
+}
+
+.qw-shot-action:hover {
+  background: var(--qw-shot-hover);
+}
+
+.qw-shot-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.qw-shot-action:not(.qw-shot-action--primary):disabled:hover {
+  background: transparent;
+}
+
+.qw-shot-action--primary {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: var(--qw-shot-accent);
+  font-weight: 600;
+}
+
+.qw-shot-action--primary:hover {
+  background: #3f88ff;
+}
+
+.qw-shot-action--primary:disabled {
+  opacity: 0.6;
+}
+
+.qw-shot-action--primary:disabled:hover {
+  background: var(--qw-shot-accent);
+}
+
+.qw-shot-swatches {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px 2px 2px;
+}
+
+.qw-shot-swatch {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  cursor: pointer;
+  /* 内圈高光让黑色块在深色工具条上可见，外圈暗边让白色块不发飘 */
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.28),
+    0 0 0 1px rgba(0, 0, 0, 0.35);
+  transition:
+    transform 0.12s ease,
+    box-shadow 0.12s ease;
+}
+
+.qw-shot-swatch:hover {
+  transform: scale(1.12);
+}
+
+.qw-shot-swatch[aria-pressed='true'] {
+  box-shadow:
+    0 0 0 2px #ffffff,
+    0 0 0 4px rgba(0, 0, 0, 0.45),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.3);
+}
+
+.qw-shot-widths {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.qw-shot-width {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.qw-shot-width:hover {
+  background: var(--qw-shot-hover);
+}
+
+.qw-shot-width[aria-pressed='true'] {
+  background: var(--qw-shot-active);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
+}
+
+.qw-shot-width-bar {
+  display: block;
+  width: 16px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.qw-shot-hint {
+  margin-left: auto;
+  padding-left: 10px;
+  color: var(--qw-shot-muted);
+  font-size: 11px;
+  letter-spacing: 0.01em;
+}
+

@@ -1,0 +1,154 @@
+import { describe, expect, it } from 'vitest';
+import {
+  MAX_COMMAND_TEMPLATE_BYTES,
+  normalizeCommandName,
+  upsertCustomCommand,
+  utf8ByteLength,
+  validateCustomCommand,
+} from './commands';
+import type { CustomCommand } from './clipboard';
+
+const EXISTING: CustomCommand[] = [
+  { name: 'g c', template: 'git add . && git commit -m "${1:-feat}"' },
+  { name: 'g p', template: 'git push' },
+];
+
+describe('normalizeCommandName', () => {
+  it('压掉首尾与词间多余空白', () => {
+    expect(normalizeCommandName('  g   c  ')).toBe('g c');
+  });
+
+  it('全是空白时得到空串', () => {
+    expect(normalizeCommandName('   ')).toBe('');
+  });
+});
+
+describe('utf8ByteLength', () => {
+  it('按 UTF-8 字节计长', () => {
+    expect(utf8ByteLength('abc')).toBe(3);
+    expect(utf8ByteLength('中')).toBe(3);
+    expect(utf8ByteLength('é')).toBe(2);
+    expect(utf8ByteLength('😀')).toBe(4);
+  });
+});
+
+describe('validateCustomCommand', () => {
+  it('合法草稿通过校验', () => {
+    expect(
+      validateCustomCommand(EXISTING, { name: 'g m', template: 'git merge "$1"' }, null),
+    ).toBeNull();
+  });
+
+  it('名称为空时拒绝', () => {
+    expect(validateCustomCommand([], { name: '  ', template: 'ls' }, null)).toBe(
+      '请输入命令名称',
+    );
+  });
+
+  it('超过 3 个词时拒绝', () => {
+    expect(
+      validateCustomCommand([], { name: 'a b c d', template: 'ls' }, null),
+    ).toBe('名称最多包含 3 个词，如 g c');
+  });
+
+  it('词里含非法字符时拒绝', () => {
+    expect(
+      validateCustomCommand([], { name: 'g .c', template: 'ls' }, null),
+    ).toBe('每个词只能包含字母、数字、_ 或 -，且以字母或数字开头');
+  });
+
+  it('保留名称 quick-cli 被拒绝（忽略大小写）', () => {
+    expect(
+      validateCustomCommand([], { name: 'Quick-CLI', template: 'ls' }, null),
+    ).toBe('quick-cli 是保留名称');
+  });
+
+  it('Windows 保留设备名被拒绝', () => {
+    expect(validateCustomCommand([], { name: 'con', template: 'ls' }, null)).toBe(
+      'CON、NUL 等 Windows 设备名不能作为命令名',
+    );
+    expect(
+      validateCustomCommand([], { name: 'lpt1 x', template: 'ls' }, null),
+    ).toBe('CON、NUL 等 Windows 设备名不能作为命令名');
+  });
+
+  it('与已有命令重名时拒绝（忽略大小写与多余空白）', () => {
+    expect(
+      validateCustomCommand(EXISTING, { name: ' G  C ', template: 'ls' }, null),
+    ).toBe('命令名称重复');
+  });
+
+  it('编辑自己时不算重名', () => {
+    expect(
+      validateCustomCommand(EXISTING, { name: 'g c', template: 'git status' }, 0),
+    ).toBeNull();
+  });
+
+  it('同一入口首词大小写不一致时拒绝', () => {
+    expect(
+      validateCustomCommand(EXISTING, { name: 'G m', template: 'ls' }, null),
+    ).toBe('同一入口的命令首词大小写需一致');
+  });
+
+  it('模板为空时拒绝', () => {
+    expect(
+      validateCustomCommand([], { name: 'g c', template: '   ' }, null),
+    ).toBe('请输入要执行的命令');
+  });
+
+  it('模板超长时拒绝（按 UTF-8 字节计）', () => {
+    // 1366 个汉字 = 4098 字节，字符数只有 1366，但后端按字节拒绝
+    expect(
+      validateCustomCommand(
+        [],
+        { name: 'g c', template: '中'.repeat(1366) },
+        null,
+      ),
+    ).toBe('命令内容过长');
+    expect(
+      validateCustomCommand(
+        [],
+        { name: 'g c', template: '中'.repeat(1365) },
+        null,
+      ),
+    ).toBeNull();
+    expect(
+      validateCustomCommand(
+        [],
+        { name: 'g c', template: 'x'.repeat(MAX_COMMAND_TEMPLATE_BYTES + 1) },
+        null,
+      ),
+    ).toBe('命令内容过长');
+  });
+
+  it('模板包含空字符时拒绝', () => {
+    expect(
+      validateCustomCommand([], { name: 'g c', template: 'ls\0' }, null),
+    ).toBe('命令内容不能包含空字符');
+  });
+});
+
+describe('upsertCustomCommand', () => {
+  it('新增时追加到末尾且不修改原数组', () => {
+    const draft: CustomCommand = { name: 'g m', template: 'git merge "$1"' };
+    const next = upsertCustomCommand(EXISTING, draft, null);
+
+    expect(next).toHaveLength(3);
+    expect(next[2]).toEqual(draft);
+    expect(EXISTING).toHaveLength(2);
+  });
+
+  it('编辑时原位替换且保持顺序', () => {
+    const draft: CustomCommand = { name: 'g c', template: 'git status' };
+    const next = upsertCustomCommand(EXISTING, draft, 0);
+
+    expect(next.map((command) => command.name)).toEqual(['g c', 'g p']);
+    expect(next[0]).toEqual(draft);
+    expect(EXISTING[0]!.template).toBe('git add . && git commit -m "${1:-feat}"');
+  });
+
+  it('索引越界时原样返回', () => {
+    const draft: CustomCommand = { name: 'g x', template: 'ls' };
+    expect(upsertCustomCommand(EXISTING, draft, 9)).toBe(EXISTING);
+  });
+});
