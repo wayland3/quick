@@ -55,9 +55,29 @@ src/lib/screenshot.ts               选区/坐标/文件名的纯函数
 - 截图进行中 `ScreenshotManager.active = true`：
   - 其他全局热键（含截图热键本身）直接忽略；
   - `OverlayManager::show_inner` 直接返回，避免浮层叠在冻结画面上；
+  - `overlay_hide` 命令直接返回：截图期间浮层是冻结画面的一部分，不能被 Esc 等路径关掉；
+  - 浮层的失焦自动隐藏跳过（见下），`deliver_prefill` 跳过，避免迟到预填写进冻结画面；
   - 单实例回调同样忽略。
-- 截图前若主浮层可见：用新增的 `HideReason::Screenshot` 隐藏——立即隐藏、状态直接回 `Hidden`、**不**恢复焦点（`hide` 的恢复线程会与截图窗口抢前台）。恢复目标在隐藏**之前**取：浮层可见用 `overlay.prev_window()`，否则 `capture_foreground()` 并排除本进程的 `overlay` / `screenshot` 窗口（Windows 按 hwnd 精确排除，设置窗口仍可作为恢复目标；Linux 拿不到 XID，按进程过滤，设置窗口不会成为恢复目标——已知限制）。
+- 浮层与截图的关系（详见 §2.1）：
+  - 浮层可见且稳定显示、面板与鼠标所在显示器相交 → **不隐藏**，作为冻结画面的一部分；结束后把焦点还给浮层。
+  - 否则（`Hiding` / 动画超时 / 不在该显示器）→ 退回旧行为：`HideReason::Screenshot` 立即隐藏、不恢复焦点，结束后恢复 `prev`。
+- 恢复目标在任何状态变化**之前**取：浮层可见用 `overlay.prev_window()`，否则 `capture_foreground()` 并排除本进程的 `overlay` / `screenshot` 窗口（Windows 按 hwnd 精确排除，设置窗口仍可作为恢复目标；Linux 拿不到 XID，按进程过滤，设置窗口不会成为恢复目标——已知限制）。
 - Wayland：`begin` 在连 X11 之前先判 `platform::screenshot::is_unsupported_session()`，直接返回 `ScreenshotUnsupported`；否则纯 Wayland 会先报「X11 connect failed」的内部错误，用户看不到「切换 X11」的提示。
+
+### 2.1 浮层参与冻结画面
+
+不隐藏浮层，靠全屏置顶的截图窗口压在浮层上面，视觉上仍是"冻结画面里带着浮层"。
+
+- **参与判定**（`overlay_participates`，纯函数 + 表驱动测试）：`Shown` 且面板矩形经 `clip_windows_to_monitor` 后仍 ≥ 8px。`Showing` 会截到半透明面板、`Hiding` 之后还有一次焦点恢复，都不参与。
+- **等待稳定**：`wait_overlay_settled` 轮询状态，最多 300ms（`90ms` 退场动画 + `150ms` 焦点恢复 + 余量）；超时按不参与处理并立即隐藏。
+- **面板矩形**：`services/window.rs::panel_screen_rect` 取浮层自己的 `outer_position` / `inner_size`（物理像素），按浮层自己的 `scale_factor` 内缩 `OVERLAY_SHADOW_PADDING = 28` 逻辑像素——**不能**用采集显示器的 scale，混合 DPI 下会算错高亮框。纯函数 `inset_rect` 单测覆盖 100%/125%/150%/200% 与过小矩形。
+- **悬停候选**：平台窗口枚举会过滤本进程窗口，所以把面板矩形和 `json-detail` 的 outer rect 插到 `windows` 头部（`windows` 只用于命中测试，不影响导出裁剪）。JSON 详情无阴影留白，直接用 outer rect。位置固定在最前：其它应用的置顶窗口若压在浮层上，命中仍算浮层（已知近似）。
+- **点击穿透**：`window.show()` 之前对可见的 `overlay` / `json-detail` 设 `set_ignore_cursor_events(true)`。个别 WM 可能把它们排在截图窗口之上，透明留白（696×536 窗口里的 640×480 之外）会吃掉画布点击。放在 show 前而不是采集前：首次创建截图窗口要等 WebView 加载（最长 3s），那段时间浮层仍在用户眼前。Linux X11 的点击穿透走输入区裁剪，行为未在真机验证（见手测清单）。
+- **焦点**：`show` 后 `ensure_shot_focus` 轮询 300ms、最多重试 3 次 `set_focus`；失败只记日志（点击画布可自愈）。截图窗口失焦时如果焦点在浮层上，先抢回截图窗口再判断是否取消，避免"按 Alt+A 闪一下就没了"。
+- **结束回焦**：`ActiveShot.overlay_visible` 标记是否参与。参与则隐藏截图窗口 → flush → 清点击穿透 → 恢复浮层/详情置顶 → 浮层 `set_focus`（`refocus_after_screenshot`：不改状态、不重发 `overlay://shown`，面板不卸载，查询词与转换链原样保留）；浮层已不在显示状态则退回 `restore(prev)`。不参与则直接 `restore(prev)`。
+- **点击穿透的所有权**：`Inner.overlay_click_through` 记录是否设过，`reset` / `apply` 都会 `clear_click_through`（幂等，失败兜底也能复位）。
+- **保存对话框**：`screenshot_set_modal(true)` 同时把截图窗口、浮层、详情降为非置顶，否则 topmost 浮层会压在原生对话框上；关闭时先恢复截图窗口置顶再聚焦。保存成功后前端不再调 `set_modal(false)`，结束路径里统一恢复浮层/详情置顶。
+- **跨屏**：浮层在别的显示器时判定为不参与，浮层先隐藏、焦点回原窗口，不会留下一个无焦点的孤儿浮层。
 
 ### 窗口识别（悬停高亮）
 
@@ -99,13 +119,18 @@ src/lib/screenshot.ts               选区/坐标/文件名的纯函数
 - `payload` 里的矩形是显示器内物理像素，按 `scale = shot.width / img.clientWidth` 换算成 CSS px；和 `toCropRect` 用同一比例，保证高亮框、选区、导出裁剪一致。
 - `toViewportRect` **不取整**：物理 → CSS → 物理（导出）必须精确往返，取整会让高亮框 / 选区 / PNG 差 1px。
 - `cursor` 只用于首帧种子（best-effort）：换算后先算一次 hover；鼠标一动就以指针位置为准。光标落在显示器外按未命中处理。
+- 首帧种子的坐标存成**相对整图的比例**（`cursorRef`），不存 CSS px：首次创建窗口时 WebView 可能还在 640×480 布局，等全屏 resize 到真实视口后按新尺寸重新换算，第一帧就不会先显示整屏、再被鼠标修正。
+- 视口变化（全屏 resize、缩放）时重算 `hoverWindowsRef`；只要**还没选区、鼠标也还没动过**（`pointerMovedRef`），就用 `seedHover` 重新播种。视口 ≤0（隐藏/未布局）时跳过，避免 1px 假整屏。
+- 视口监听同时用 `ResizeObserver`（根节点）和 window `resize`：首次创建时全屏 resize 可能早于监听器挂载，只靠 `resize` 会漏掉。
+- `seedHoverRect(cursor, windows, viewport)` 是纯函数：命中窗口用窗口矩形，光标未知 / 桌面空白回退整个视口。
+- `ui_ready` 在 `img.decode()` 之后等一帧（`requestAnimationFrame`，32ms 超时兜底）再发：确保新图 + 悬停高亮已经合成，复用截图窗口时不会先闪一下上一张截图；隐藏窗口的 rAF 可能被节流，超时兜底避免后端一直等到超时。
 - 未选中时按下：位移 < 4 CSS px 视为点击 → 选中光标下窗口；命中不到窗口（桌面空白）→ 选中整屏。规则与当前工具无关（未选中时先选区域，才能画标注）。
 - 位移 ≥ 4 px 进入自由框选；拖动期间不渲染悬停高亮。
 - 已选中且 `tool === 'select'` 时，点选区外同样按「点击选窗口 / 整屏」处理；标注工具下点选区外一律忽略（保持标注坐标不错位）。
 - 位移在 4–8px 之间（超过点击阈值但不足最小选区）：按起点位置的窗口 / 整屏处理，而不是清空选区——避免「点一下手抖什么都没发生」。
 - 双击复制只在「按下时选区已存在」时生效（`selectionGestureRef === 'existing'`）：快速点 A 再点 B 是重选，不应静默写剪贴板。
 - 高亮渲染：目标矩形 1px 白描边 + 尺寸标签，外部用 `box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45)` 压暗，目标保持 0% 压暗（原亮度）。目标覆盖整个视口（桌面 / 最大化窗口）时不画描边、不压暗，只显示「整个显示器 · 单击选择」。
-- 纯函数（`src/lib/screenshot.ts`）：`windowAt`（列表最上层在前，返回第一个命中）、`selectionFromClick`（命中窗口返回该矩形，否则整屏）、`isClickGesture`（阈值 4px）、`toViewportRect`（物理 → CSS，不取整）。
+- 纯函数（`src/lib/screenshot.ts`）：`windowAt`（列表最上层在前，返回第一个命中）、`seedHoverRect`（首帧悬停种子）、`selectionFromClick`（命中窗口返回该矩形，否则整屏）、`isClickGesture`（阈值 4px）、`toViewportRect`（物理 → CSS，不取整）。
 - 性能：hover 只在命中矩形变化时 setState；`0 0 0 9999px` 阴影每帧重绘代价高，靠去重避免同一窗口内反复触发。
 
 ## 3. 平台采集
@@ -153,7 +178,7 @@ pub fn capture(rect: &MonitorRect) -> Result<CapturedImage, AppError>;
 - 自定义 scheme + `fetch`/`Blob` 能省 base64，但需要额外注册协议并处理各平台 URL 形式，v1 不做。
 - 上限：单张 PNG 超过 32MB 时返回 `screenshot.too_large`，不进入 IPC。
 - 不做临时文件：取消/关闭只清内存。代价是截图期间多一份 base64 内存（4K 约 3–11MB），窗口关闭即释放。
-- `ScreenshotPayload` 一并携带 `windows` 与 `cursor`：窗口矩形只有几十条，跟图走可以省一次 IPC 往返，也天然和 `shot_id` 对齐；失败时是空数组，前端忽略。
+- `ScreenshotPayload` 一并携带 `windows` 与 `cursor`：窗口矩形只有几十条，跟图走可以省一次 IPC 往返，也天然和 `shot_id` 对齐；失败时是空数组，前端忽略。浮层参与时，面板本体与 `json-detail` 的矩形会插在最前面（见 §2.1）。
 
 ## 5. IPC
 
@@ -261,9 +286,9 @@ Idle → Capturing → Selecting → Idle
 - 迁移集中在 `services/screenshot/state.rs::advance(session, event) -> Vec<Step>`：纯函数、无 IO、可表驱动测试；`ScreenshotManager` 只执行返回的动作。
 - 事件：`Trigger` / `Captured{shot_id}` / `Revealed` / `Finish{shot_id}` / `Cancel` / `Failed`。
 - 动作：`StartCapture` / `AwaitFirstFrame` / `ShowWindow` / `HideWindow` / `RestoreFocus` / `ClearShot` / `InvalidateCapture` / `Ignore`。
-- `Capturing`：截图活跃置位 → 若浮层可见先取恢复目标并用 `HideReason::Screenshot` 立即隐藏 → 等待 80ms → 采集 → 编码 PNG → 存内存 → 创建/复用窗口 → `set_fullscreen_on_monitor` → `emit_to("screenshot", "screenshot://armed", { shot_id })` → 等 `ui_ready(shot_id)` 或超时 → 显示并聚焦 → `Revealed` 进入 `Selecting`。
+- `Capturing`：截图活跃置位 → 取恢复目标 → 若浮层可见：等待动画稳定并判定是否参与（参与则不隐藏，否则 `HideReason::Screenshot` 立即隐藏）→ `PinManager::hide_all` → 等待 80ms → 采集 → 编码 PNG → 存内存 → 创建/复用窗口 → `set_fullscreen_on_monitor` → 显示前设点击穿透 → `emit_to("screenshot", "screenshot://armed", { shot_id })` → 等 `ui_ready(shot_id)` 或超时 → 显示并聚焦（`ensure_shot_focus`）→ `Revealed` 进入 `Selecting`。
 - `Selecting`：前端交互；后端不主动隐藏窗口。
-- 结束：`Finish` / `Cancel` 隐藏窗口 → 清空内存 → 截图活跃复位 → 尽力恢复截图前的前台窗口。
+- 结束：`Finish` / `Cancel` 隐藏窗口 → 清空内存 → 截图活跃复位 → 清点击穿透 → 参与过则恢复置顶并回焦浮层，否则尽力恢复截图前的前台窗口。
 - 重复热键：`Capturing` / `Selecting` 都忽略，不重启。
 - 迟到的 `Finish`（copy/save/cancel）：`shot_id` 与当前不一致时保留现场，不会作用到下一次截图。
 - 采集期间 `Cancel`：只递增代次并清空图像，采集线程完成后丢弃结果，不再显示窗口。
@@ -299,6 +324,8 @@ Idle → Capturing → Selecting → Idle
 - base64 解码正常/非法输入——已实现；体积上限只靠常量约束，未单独测试。
 - 状态机 `advance` 表驱动（重复热键、采集期间取消、窗口未显示时 finish、过期 `shot_id`、采集失败）——已实现。
 - 窗口矩形裁剪 `clip_windows_to_monitor`：部分越界、完全越界、负坐标、保持 z-order——已实现。
+- 浮层参与判定 `overlay_participates`：`Shown` 参与、`Showing`/`Hiding`/`Hidden` 不参与、跨屏不参与、露出不足 8px 不参与、无矩形不参与——已实现。
+- 面板矩形 `inset_rect`：100%/125%/150%/200% 的阴影留白换算与过小矩形——已实现。
 - `ScreenshotPayload` IPC 契约：字段集合与前端 fixture 一致——已实现。
 - X11 像素解包：`unpack_pixels` 已抽成只吃数据的纯函数，合成 mask / stride 的单测待补（需 Linux 环境）。
 - 平台窗口枚举（`EnumWindows` / `_NET_CLIENT_LIST_STACKING`、DWM 边界、frame extents）：依赖真机，只做手测。
@@ -324,7 +351,11 @@ Idle → Capturing → Selecting → Idle
 - 混合 DPI 交替截图，核对选区边缘与导出 PNG 像素一致。
 - 悬停高亮：记事本、Chrome、VS Code、任务栏、桌面空白；单击后选区与高亮框像素一致。
 - 工具条在浅色截图（白底网页）与深色截图（深色 IDE）上文字/颜色块都清晰可辨。
-- 浮层打开时按截图热键，Esc 后焦点回原窗口。
+- 浮层打开时按截图热键：浮层出现在冻结画面里，悬停/单击能选中面板；`Esc` 后回到浮层，输入与转换链保留。
+- 浮层打开时截图复制/保存：结束后焦点在浮层，不回到截图前的应用。
+- 浮层在 A 屏、光标在 B 屏按截图热键：B 屏画面不含浮层，结束后焦点回原应用。
+- 保存对话框打开时浮层不压住对话框；保存成功后浮层仍置顶。
+- 剪贴板浮层 + JSON 详情同时打开时截图：两者都在画面里，悬停能分别选中。
 - 选区中 Alt+Tab、按 `Alt+Q`、点托盘，确认不会叠加浮层或卡死。
 - 记事本、Chrome、VS Code 截图复制/保存；管理员窗口。
 - Linux X11：GNOME / KDE，单屏与双屏；悬停高亮含窗口管理器标题栏；面板 / 隐藏窗口不出现在高亮里。

@@ -151,6 +151,12 @@ pub fn show_without_activating(window: &tauri::WebviewWindow) -> Result<(), AppE
     }
 }
 
+/// 进程可执行文件名（仅 Windows；用于日志与终端识别）
+#[cfg(target_os = "windows")]
+pub(crate) fn process_name(pid: u32) -> Option<String> {
+    windows_impl::process_name(pid)
+}
+
 /// 检测当前进程是否提权
 pub fn current_process_elevated() -> bool {
     #[cfg(target_os = "windows")]
@@ -317,7 +323,7 @@ mod windows_impl {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
 
-        let process_name = get_process_name(pid).unwrap_or_else(|| "unknown".to_string());
+        let process = process_name(pid).unwrap_or_else(|| "unknown".to_string());
         let is_elevated = check_elevated(pid);
         let is_minimized = unsafe { IsIconic(hwnd) }.as_bool();
         let focus_child = get_focus_child(hwnd);
@@ -325,7 +331,7 @@ mod windows_impl {
         Some(ForegroundWindow {
             hwnd: hwnd.0 as isize,
             pid,
-            process_name,
+            process_name: process,
             window_title: String::new(),
             is_elevated,
             is_minimized,
@@ -334,7 +340,7 @@ mod windows_impl {
         })
     }
 
-    fn get_process_name(pid: u32) -> Option<String> {
+    pub(crate) fn process_name(pid: u32) -> Option<String> {
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
 
         let mut buf = [0u16; 1024];

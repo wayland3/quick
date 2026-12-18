@@ -229,6 +229,7 @@ mod windows_impl {
     /// 记录焦点元素元信息，便于定位「某个应用读不到」的原因
     unsafe fn log_focused_element(element: &IUIAutomationElement) {
         let pid = element.CurrentProcessId().unwrap_or(0);
+        let process = crate::platform::focus::process_name(pid as u32).unwrap_or_default();
         let class = element
             .CurrentClassName()
             .map(|value| value.to_string())
@@ -238,8 +239,9 @@ mod windows_impl {
             .map(|value| value.0)
             .unwrap_or(0);
         log::info!(
-            "[selection] focused: pid={} class='{}' control_type={}",
+            "[selection] focused: pid={} process='{}' class='{}' control_type={}",
             pid,
+            process,
             class,
             control_type
         );

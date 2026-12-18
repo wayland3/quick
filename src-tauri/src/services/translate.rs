@@ -201,18 +201,68 @@ pub fn normalize(s: &str) -> String {
 
 /// 语言检测：含 CJK 字符 → 中→英；否则 → 英→中
 pub fn detect_language(input: &str) -> TranslateDirection {
-    let has_cjk = input.chars().any(|c| {
-        let code = c as u32;
-        (0x4E00..=0x9FFF).contains(&code)
-            || (0x3400..=0x4DBF).contains(&code)
-            || (0x20000..=0x2A6DF).contains(&code)
-    });
-
-    if has_cjk {
+    if input.chars().any(is_cjk) {
         TranslateDirection::ZhToEn
     } else {
         TranslateDirection::EnToZh
     }
+}
+
+/// 是否 CJK 汉字（含扩展 A / B 区）
+fn is_cjk(c: char) -> bool {
+    let code = c as u32;
+    (0x4E00..=0x9FFF).contains(&code)
+        || (0x3400..=0x4DBF).contains(&code)
+        || (0x20000..=0x2A6DF).contains(&code)
+}
+
+/// 中文句子标点：出现即按句子处理（单字/词不会带这些标点）
+const SENTENCE_PUNCT: [char; 6] = ['。', '，', '、', '；', '！', '？'];
+
+/// 浏览器翻译单次输入上限：超过只走本地词典 / 搜索，避免超长 URL
+pub const MAX_WEB_TRANSLATE_CHARS: usize = 300;
+
+/// 输入是否"像句子"
+///
+/// 判据（满足任意一条）：含空白（多词）、含中文句读、CJK 字符 ≥5。
+/// 单个单词/中文词不触发，继续走本地词典行，避免每次查询多一行。
+/// 明显的路径 / URL 直接排除，避免出现「翻译 C:\Program Files」。
+pub fn looks_like_sentence(input: &str) -> bool {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || is_path_or_url(trimmed) {
+        return false;
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return true;
+    }
+    if trimmed.chars().any(|c| SENTENCE_PUNCT.contains(&c)) {
+        return true;
+    }
+    trimmed.chars().filter(|c| is_cjk(*c)).count() >= 5
+}
+
+/// 明显的本地路径 / URL：不当作待翻译的句子
+fn is_path_or_url(input: &str) -> bool {
+    input.contains("://")
+        || input.contains('\\')
+        || input.starts_with('/')
+        || input.starts_with("~/")
+}
+
+/// 构建 Google 翻译 URL：目标语言按输入语言自动选择（中→英、其他→中）
+pub fn build_google_translate_url(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_WEB_TRANSLATE_CHARS {
+        return None;
+    }
+    let target = match detect_language(trimmed) {
+        TranslateDirection::EnToZh => "zh-CN",
+        TranslateDirection::ZhToEn => "en",
+    };
+    let encoded = urlencoding::encode(trimmed);
+    Some(format!(
+        "https://translate.google.com/?sl=auto&tl={target}&text={encoded}&op=translate"
+    ))
 }
 
 /// 构建 Google 搜索 URL
@@ -270,5 +320,53 @@ mod tests {
         let url = build_baidu_url("你好");
         assert!(url.contains("baidu.com/s"));
         assert!(url.contains("wd="));
+    }
+
+    #[test]
+    fn 判句_多词与单词语() {
+        // 单词 / 中文词：不当作句子
+        assert!(!looks_like_sentence(""));
+        assert!(!looks_like_sentence("   "));
+        assert!(!looks_like_sentence("chrome"));
+        assert!(!looks_like_sentence("serendipity"));
+        assert!(!looks_like_sentence("你好"));
+        assert!(!looks_like_sentence("天气预报"));
+        // 多词 / 带空白的短语：当作句子
+        assert!(looks_like_sentence("how are you"));
+        assert!(looks_like_sentence("good morning"));
+        assert!(looks_like_sentence("  hello world  "));
+        // URL 里的点不构成句子
+        assert!(!looks_like_sentence("github.com"));
+        // 明显的路径 / URL 不翻译
+        assert!(!looks_like_sentence(r"C:\Program Files"));
+        assert!(!looks_like_sentence("https://example.com/a b"));
+        assert!(!looks_like_sentence("/usr/local/bin"));
+        assert!(!looks_like_sentence("~/Documents/My Notes"));
+    }
+
+    #[test]
+    fn 判句_中文句读与长度() {
+        // 句读是强信号
+        assert!(looks_like_sentence("你好，世界"));
+        assert!(looks_like_sentence("生日快乐！"));
+        // 无标点时按 CJK 字符数（≥5）
+        assert!(!looks_like_sentence("生日快乐")); // 4 字：词
+        assert!(looks_like_sentence("生日快乐呀")); // 5 字：按句子
+        assert!(looks_like_sentence("今天天气怎么样"));
+    }
+
+    #[test]
+    fn 浏览器翻译url按方向选目标语言() {
+        // 英文 → 中文
+        let url = build_google_translate_url("how are you").expect("url");
+        assert!(url.starts_with("https://translate.google.com/?sl=auto&tl=zh-CN&text="));
+        assert!(url.contains("how%20are%20you"));
+        // 中文 → 英文
+        let url = build_google_translate_url("今天天气怎么样").expect("url");
+        assert!(url.starts_with("https://translate.google.com/?sl=auto&tl=en&text="));
+        // 空输入 / 超长输入不生成
+        assert!(build_google_translate_url("   ").is_none());
+        let long = "a".repeat(MAX_WEB_TRANSLATE_CHARS + 1);
+        assert!(build_google_translate_url(&long).is_none());
     }
 }

@@ -40,8 +40,13 @@ pub enum LauncherKind {
     Command,
     #[serde(rename = "translate")]
     Translate,
+    /// 浏览器翻译（整句）：打开 Google 翻译，不复制、不出内联译文
+    #[serde(rename = "translate-web")]
+    TranslateWeb,
     #[serde(rename = "search")]
     Search,
+    #[serde(rename = "calc")]
+    Calc,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,9 +183,15 @@ pub struct Settings {
     /// 顺序 = 输出顺序
     #[serde(default = "default_convert_timezones")]
     pub convert_timezones: Vec<String>,
+    /// 计算器开关（默认开启）
+    #[serde(default = "default_true")]
+    pub calc_enabled: bool,
     /// 翻译与搜索兜底开关（默认开启）
     #[serde(default = "default_true")]
     pub translate_enabled: bool,
+    /// 浏览器翻译（整句，Google 翻译）开关，默认开启
+    #[serde(default = "default_true")]
+    pub translate_web_enabled: bool,
     /// 搜索兜底开关（默认开启）
     #[serde(default = "default_true")]
     pub search_enabled: bool,
@@ -296,7 +307,9 @@ impl Default for Settings {
             convert_md5_enabled: true,
             convert_json_enabled: true,
             convert_timezones: default_convert_timezones(),
+            calc_enabled: true,
             translate_enabled: true,
+            translate_web_enabled: true,
             search_enabled: true,
             launcher_app_limit: default_launcher_app_limit(),
             search_engines: default_search_engines(),
@@ -951,6 +964,19 @@ mod settings_tests {
         expected_sorted.sort();
 
         assert_eq!(actual, expected_sorted);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 启动器结果类型序列化为前端约定值() {
+        assert_eq!(
+            serde_json::to_string(&LauncherKind::Calc).expect("serialize calc"),
+            "\"calc\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LauncherKind::TranslateWeb).expect("serialize translate-web"),
+            "\"translate-web\""
+        );
     }
 
     #[test]

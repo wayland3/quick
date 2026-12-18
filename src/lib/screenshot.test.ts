@@ -6,6 +6,7 @@ import {
   normalizeSelection,
   pointInRect,
   resizeSelection,
+  seedHoverRect,
   selectionFromClick,
   selectionLabel,
   toCropRect,
@@ -101,6 +102,27 @@ describe('悬停窗口命中', () => {
     expect(windowAt({ x: 100, y: 100 }, windows)).toEqual(windows[0]);
     expect(windowAt({ x: 300, y: 250 }, windows)).toEqual(windows[0]);
     expect(windowAt({ x: 1000, y: 200 }, windows)).toBeNull();
+  });
+});
+
+describe('首帧悬停种子', () => {
+  const viewport = { width: 1920, height: 1080 };
+  const windows = [
+    { x: 400, y: 200, width: 800, height: 600 },
+    { x: 0, y: 0, width: 1920, height: 1080 },
+  ];
+
+  it('光标命中窗口时用该窗口', () => {
+    expect(seedHoverRect({ x: 500, y: 300 }, windows, viewport)).toEqual(windows[0]);
+  });
+
+  it('光标未知或落在桌面空白时回退整个视口', () => {
+    expect(seedHoverRect(null, windows, viewport)).toEqual({ ...viewport, x: 0, y: 0 });
+    expect(seedHoverRect({ x: 2000, y: 900 }, [], viewport)).toEqual({
+      x: 0,
+      y: 0,
+      ...viewport,
+    });
   });
 });
 

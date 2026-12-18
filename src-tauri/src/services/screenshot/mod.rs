@@ -10,7 +10,7 @@ use crate::error::AppError;
 use crate::models::{ScreenPoint, ScreenRect, ScreenshotPayload};
 use crate::platform::focus::{self, ForegroundWindow, MonitorRect};
 use crate::services::pin::PinManager;
-use crate::services::window::{HideReason, OverlayManager};
+use crate::services::window::{HideReason, OverlayManager, OverlayState};
 use base64::Engine;
 use state::{Event, Session, Step};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +21,8 @@ use tauri::{Emitter, Manager, PhysicalPosition};
 /// 截图窗口 label
 pub const WINDOW_LABEL: &str = "screenshot";
 
-/// 主浮层隐藏后等待一帧再采集，避免把退场中的浮层截进画面
+/// 采集前等一帧：让浮层/贴图的窗口操作与画面状态稳定（贴图由 hide_all 同步隐藏，
+/// 但窗口消息仍在界面线程排队）
 const CAPTURE_DELAY: Duration = Duration::from_millis(80);
 
 /// 等待前端解码完成的上限（窗口已加载）
@@ -43,6 +44,8 @@ struct ActiveShot {
     width: u32,
     height: u32,
     prev: Option<ForegroundWindow>,
+    /// 浮层是否留在本次冻结画面里：结束时把焦点交还浮层而不是 `prev`
+    overlay_visible: bool,
     /// 采集自哪块显示器（贴图定位用）
     monitor: MonitorRect,
     /// 采集时刻的顶层窗口矩形（已裁剪到显示器，最上层在前）
@@ -59,6 +62,8 @@ struct Inner {
     ready: bool,
     /// 采集代次：取消时递增，让进行中的采集线程丢弃结果
     generation: u64,
+    /// 浮层/详情是否被设成点击穿透：谁设谁清，失败兜底也能复位
+    overlay_click_through: bool,
 }
 
 /// 截图管理器
@@ -105,6 +110,27 @@ impl ScreenshotManager {
         self.modal.load(Ordering::SeqCst)
     }
 
+    /// 截图窗口显示前让浮层/详情让出鼠标：个别 WM 会把它们排在截图窗口之上，
+    /// 透明留白区会吃掉画布上的点击
+    fn set_click_through(&self, app: &tauri::AppHandle) {
+        {
+            let mut inner = self.lock();
+            inner.overlay_click_through = true;
+        }
+        set_own_windows_click_through(app, true);
+    }
+
+    /// 结束/失败时复位点击穿透；只在真的设过时发消息，但每次都会清标记（幂等）
+    fn clear_click_through(&self, app: &tauri::AppHandle) {
+        let pending = {
+            let mut inner = self.lock();
+            std::mem::replace(&mut inner.overlay_click_through, false)
+        };
+        if pending {
+            set_own_windows_click_through(app, false);
+        }
+    }
+
     /// 开始截图；重复触发直接忽略
     pub fn begin(app: &tauri::AppHandle) -> Result<(), AppError> {
         let manager = app.state::<ScreenshotManager>();
@@ -147,11 +173,11 @@ impl ScreenshotManager {
         Ok(())
     }
 
-    /// 取显示器、隐藏浮层、启动采集线程
+    /// 取显示器、确定浮层是否参与冻结画面、启动采集线程
     fn prepare(&self, app: &tauri::AppHandle, generation: u64) -> Result<(), AppError> {
         let monitor = focus::cursor_monitor_rect()?;
 
-        // 恢复目标必须在隐藏浮层之前取：隐藏后 z-order 的下一个窗口不一定是用户原窗口
+        // 恢复目标必须在窗口状态变化之前取：浮层隐藏后 z-order 的下一个窗口不一定是用户原窗口
         let overlay = app.get_webview_window("overlay");
         let shot_window = app.get_webview_window(WINDOW_LABEL);
         let overlay_visible = overlay
@@ -167,16 +193,31 @@ impl ScreenshotManager {
             })
         };
 
-        if overlay_visible {
-            if let Some(window) = overlay {
-                if let Err(error) = app
-                    .state::<OverlayManager>()
-                    .hide(&window, HideReason::Screenshot)
-                {
-                    log::warn!("screenshot: hide overlay failed: {}", error);
+        // 浮层留在冻结画面里（截图结束后回到浮层）；不满足参与条件时退回旧行为先隐藏
+        let overlay_panel = if overlay_visible {
+            wait_overlay_settled(app);
+            let state = app.state::<OverlayManager>().get_state();
+            let panel = overlay
+                .as_ref()
+                .and_then(crate::services::window::panel_screen_rect)
+                .filter(|rect| overlay_participates(state, Some(*rect), &monitor));
+            if panel.is_none() {
+                // 退场未结束 / 动画超时 / 浮层在别的显示器：立即隐藏且不恢复焦点，
+                // 结束后由 prev 兜底（这类情况浮层本来就不在冻结画面里）
+                log::info!("screenshot: overlay not in shot, hiding it");
+                if let Some(window) = overlay.as_ref() {
+                    if let Err(error) = app
+                        .state::<OverlayManager>()
+                        .hide(window, HideReason::Screenshot)
+                    {
+                        log::warn!("screenshot: hide overlay failed: {}", error);
+                    }
                 }
             }
-        }
+            panel
+        } else {
+            None
+        };
 
         // 贴图会盖在冻结画面上、也会被截进画面：采集前统一隐藏，结束后恢复
         app.state::<PinManager>().hide_all(app);
@@ -185,7 +226,9 @@ impl ScreenshotManager {
         std::thread::Builder::new()
             .name("quick-screenshot".into())
             .spawn(move || {
-                if let Err(error) = run_capture(&app_handle, generation, monitor, prev) {
+                if let Err(error) =
+                    run_capture(&app_handle, generation, monitor, prev, overlay_panel)
+                {
                     log::error!("screenshot: capture failed: {}", error);
                     if let Some(manager) = app_handle.try_state::<ScreenshotManager>() {
                         manager.reset(&app_handle);
@@ -213,6 +256,7 @@ impl ScreenshotManager {
         self.modal.store(false, Ordering::SeqCst);
         // 采集失败也要把截图期间隐藏的贴图放出来
         app.state::<PinManager>().show_all(app);
+        self.clear_click_through(app);
     }
 
     /// 按 shot_id 取图像；shot_id 为 0 表示「当前这次」，过期 id 返回 None
@@ -259,29 +303,33 @@ impl ScreenshotManager {
 
     /// 结束一次截图：隐藏窗口、清空内存、恢复焦点
     pub fn finish(&self, app: &tauri::AppHandle, shot_id: u64) -> Result<(), AppError> {
-        let (steps, prev) = {
+        let (steps, prev, resume_overlay) = {
             let mut inner = self.lock();
             let steps = state::advance(&mut inner.session, Event::Finish { shot_id });
             if steps.contains(&Step::Ignore) {
                 log::debug!("screenshot: finish ignored for stale shot {}", shot_id);
                 return Ok(());
             }
-            let prev = if steps.contains(&Step::ClearShot) {
-                inner.shot.take().and_then(|shot| shot.prev)
+            let (prev, resume_overlay) = if steps.contains(&Step::ClearShot) {
+                inner
+                    .shot
+                    .take()
+                    .map(|shot| (shot.prev, shot.overlay_visible))
+                    .unwrap_or((None, false))
             } else {
-                None
+                (None, false)
             };
-            (steps, prev)
+            (steps, prev, resume_overlay)
         };
 
-        self.apply(app, &steps, prev);
+        self.apply(app, &steps, prev, resume_overlay);
         log::info!("screenshot: finished shot {}", shot_id);
         Ok(())
     }
 
     /// 关闭窗口（失焦 / CloseRequested）；只结束当前截图
     pub fn cancel(&self, app: &tauri::AppHandle) {
-        let (steps, prev) = {
+        let (steps, prev, resume_overlay) = {
             let mut inner = self.lock();
             let steps = state::advance(&mut inner.session, Event::Cancel);
             if steps.contains(&Step::Ignore) {
@@ -290,15 +338,19 @@ impl ScreenshotManager {
             if steps.contains(&Step::InvalidateCapture) {
                 inner.generation = inner.generation.wrapping_add(1);
             }
-            let prev = if steps.contains(&Step::ClearShot) {
-                inner.shot.take().and_then(|shot| shot.prev)
+            let (prev, resume_overlay) = if steps.contains(&Step::ClearShot) {
+                inner
+                    .shot
+                    .take()
+                    .map(|shot| (shot.prev, shot.overlay_visible))
+                    .unwrap_or((None, false))
             } else {
-                None
+                (None, false)
             };
-            (steps, prev)
+            (steps, prev, resume_overlay)
         };
 
-        self.apply(app, &steps, prev);
+        self.apply(app, &steps, prev, resume_overlay);
         log::info!("screenshot: cancelled");
     }
 
@@ -321,6 +373,21 @@ impl ScreenshotManager {
                 .and_then(|window| window.is_focused().ok())
                 .unwrap_or(false);
             if !focused {
+                // 浮层还在冻结画面里时，个别 WM 可能把焦点留在浮层上：
+                // 先把焦点抢回截图窗口，不要直接取消
+                let overlay_focused = app
+                    .get_webview_window("overlay")
+                    .and_then(|window| window.is_focused().ok())
+                    .unwrap_or(false);
+                if overlay_focused {
+                    log::info!("screenshot: overlay kept focus, reclaiming");
+                    if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+                        if let Err(error) = window.set_focus() {
+                            log::warn!("screenshot: reclaim focus failed: {}", error);
+                        }
+                    }
+                    return;
+                }
                 log::info!("screenshot: window lost focus, cancelling");
                 manager.cancel(&app);
             }
@@ -328,7 +395,13 @@ impl ScreenshotManager {
     }
 
     /// 执行状态机返回的动作
-    fn apply(&self, app: &tauri::AppHandle, steps: &[Step], prev: Option<ForegroundWindow>) {
+    fn apply(
+        &self,
+        app: &tauri::AppHandle,
+        steps: &[Step],
+        prev: Option<ForegroundWindow>,
+        resume_overlay: bool,
+    ) {
         if steps.contains(&Step::HideWindow) {
             if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
                 if let Err(error) = window.hide() {
@@ -343,16 +416,55 @@ impl ScreenshotManager {
         self.active.store(false, Ordering::SeqCst);
         self.modal.store(false, Ordering::SeqCst);
 
+        // 浮层留在冻结画面里：把焦点交还浮层，面板状态（查询词 / 转换链）原样保留，
+        // 不恢复 prev —— 那个目标由浮层关闭时再还原
+        if resume_overlay {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                // 等界面线程处理完截图窗口的 hide，再复位穿透/焦点
+                if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+                    let _ = window.is_visible();
+                }
+                if let Some(manager) = app.try_state::<ScreenshotManager>() {
+                    manager.clear_click_through(&app);
+                }
+                // 保存对话框期间浮层/详情被降级过；保存成功后不会再走 set_modal(false)
+                restore_own_windows_topmost(&app);
+                let refocused = app
+                    .get_webview_window("overlay")
+                    .map(|overlay| {
+                        app.state::<OverlayManager>()
+                            .refocus_after_screenshot(&overlay)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if refocused {
+                    return;
+                }
+                // 浮层已经不在显示状态：退回原来的焦点恢复目标
+                restore_focus(prev);
+            });
+            return;
+        }
+
+        // 浮层没有参与这次冻结画面：清掉可能的点击穿透，再按原逻辑恢复 prev
+        self.clear_click_through(app);
         if steps.contains(&Step::RestoreFocus) {
-            if let Some(prev) = prev {
-                std::thread::spawn(move || {
-                    if let Err(error) = focus::restore(&prev, 150) {
-                        log::warn!("screenshot: focus restoration failed: {}", error);
-                    }
-                });
-            }
+            restore_focus(prev);
         }
     }
+}
+
+/// 尽力把焦点还给截图前的前台窗口
+fn restore_focus(prev: Option<ForegroundWindow>) {
+    let Some(prev) = prev else {
+        return;
+    };
+    std::thread::spawn(move || {
+        if let Err(error) = focus::restore(&prev, 150) {
+            log::warn!("screenshot: focus restoration failed: {}", error);
+        }
+    });
 }
 
 /// 截图是否正在进行（供热键与浮层拦截）
@@ -360,6 +472,91 @@ pub fn is_active(app: &tauri::AppHandle) -> bool {
     app.try_state::<ScreenshotManager>()
         .map(|manager| manager.is_active())
         .unwrap_or(false)
+}
+
+/// 浮层入场/退场动画与在途焦点恢复的等待上限
+const OVERLAY_SETTLE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// 等浮层动画结束
+///
+/// `Showing` 采集到的是半透明面板；`Hiding` 之后还有一次焦点恢复（约 150ms），
+/// 提前采集会被它抢前台。都只影响极短时序，超时后退化为「不参与」。
+fn wait_overlay_settled(app: &tauri::AppHandle) {
+    let manager = app.state::<OverlayManager>();
+    let deadline = Instant::now() + OVERLAY_SETTLE_TIMEOUT;
+    while matches!(
+        manager.get_state(),
+        OverlayState::Showing | OverlayState::Hiding
+    ) {
+        if Instant::now() >= deadline {
+            log::warn!("screenshot: overlay animation not settled, degrading");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// JSON 详情窗口的屏幕物理像素矩形（透明窗口，无阴影留白）
+fn detail_screen_rect(app: &tauri::AppHandle) -> Option<ScreenRect> {
+    let window = app.get_webview_window(crate::services::jsondetail::DETAIL_WINDOW_LABEL)?;
+    if !window.is_visible().unwrap_or(false) {
+        return None;
+    }
+    let position = window.outer_position().ok()?;
+    let size = window.inner_size().ok()?;
+    Some(ScreenRect {
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
+    })
+}
+
+/// 截图期间让浮层/详情点击穿透，结束后统一复位
+///
+/// 只处理可见窗口：隐藏的窗口会在 `show_inner` 里自己复位。
+fn set_own_windows_click_through(app: &tauri::AppHandle, ignore: bool) {
+    for label in ["overlay", crate::services::jsondetail::DETAIL_WINDOW_LABEL] {
+        let Some(window) = app.get_webview_window(label) else {
+            continue;
+        };
+        if ignore && !window.is_visible().unwrap_or(false) {
+            continue;
+        }
+        if let Err(error) = window.set_ignore_cursor_events(ignore) {
+            log::warn!(
+                "screenshot: {} click-through={} failed: {}",
+                label,
+                ignore,
+                error
+            );
+        }
+    }
+}
+
+/// 恢复浮层/详情的置顶状态（保存对话框期间被降级过）
+fn restore_own_windows_topmost(app: &tauri::AppHandle) {
+    for label in ["overlay", crate::services::jsondetail::DETAIL_WINDOW_LABEL] {
+        let Some(window) = app.get_webview_window(label) else {
+            continue;
+        };
+        if let Err(error) = window.set_always_on_top(true) {
+            log::warn!("screenshot: restore {} topmost failed: {}", label, error);
+        }
+    }
+}
+
+/// 浮层是否参与本次冻结画面
+///
+/// 只有稳定显示（`Shown`）且面板与采集显示器相交时才算：`Showing` 会截到半透明面板，
+/// `Hiding` 之后还有一次焦点恢复；跨屏时浮层不在画面里，结束回焦会把焦点丢到另一块屏。
+fn overlay_participates(
+    state: OverlayState,
+    panel: Option<ScreenRect>,
+    monitor: &MonitorRect,
+) -> bool {
+    state == OverlayState::Shown
+        && panel.is_some_and(|rect| !clip_windows_to_monitor(&[rect], monitor).is_empty())
 }
 
 /// 屏幕绝对坐标的窗口矩形 → 显示器内相对坐标，丢弃只露出边角的窗口
@@ -397,6 +594,7 @@ fn run_capture(
     generation: u64,
     monitor: MonitorRect,
     prev: Option<ForegroundWindow>,
+    overlay_panel: Option<ScreenRect>,
 ) -> Result<(), AppError> {
     std::thread::sleep(CAPTURE_DELAY);
 
@@ -405,14 +603,27 @@ fn run_capture(
     // 与冻结画面同一时刻取窗口快照：截图窗口显示后画面不再变化，
     // 窗口列表与图像同源才能保证悬停高亮框和像素对齐。
     let hover = crate::platform::screenshot::hover_info();
-    let windows = clip_windows_to_monitor(&hover.windows, &monitor);
+    let mut windows = clip_windows_to_monitor(&hover.windows, &monitor);
+
+    // 浮层保留在冻结画面里，但平台窗口枚举会过滤本进程窗口：
+    // 把面板本体（以及旁边的 JSON 详情）补成最上层候选，悬停/单击才对得上画面。
+    let overlay_in_shot = overlay_panel.is_some();
+    if let Some(panel) = overlay_panel {
+        let mut own = vec![panel];
+        if let Some(detail) = detail_screen_rect(app) {
+            own.push(detail);
+        }
+        windows.splice(0..0, clip_windows_to_monitor(&own, &monitor));
+    }
+
     let cursor = hover.cursor.map(|point| ScreenPoint {
         x: point.x - monitor.x,
         y: point.y - monitor.y,
     });
     log::info!(
-        "screenshot: hover targets: {} windows in monitor",
-        windows.len()
+        "screenshot: hover targets: {} windows in monitor (overlay in shot: {})",
+        windows.len(),
+        overlay_in_shot
     );
 
     let png = crate::platform::imaging::rgba_to_png(image.width, image.height, &image.rgba)?;
@@ -442,6 +653,7 @@ fn run_capture(
             width: image.width,
             height: image.height,
             prev,
+            overlay_visible: overlay_in_shot,
             monitor,
             windows,
             cursor,
@@ -497,6 +709,13 @@ fn run_capture(
         return Ok(());
     }
 
+    // 窗口即将显示：让浮层/详情让出鼠标，避免透明留白吃掉画布上的点击。
+    // 放在 show 之前而不是采集前：首次创建窗口要等 WebView 加载（最长 3s），
+    // 那段时间浮层仍在用户眼前，直接穿透会显得"点不动"。
+    if overlay_in_shot {
+        manager.set_click_through(app);
+    }
+
     window.show()?;
 
     // 先进入 Selecting：show 之后到设焦点之间可能收到失焦事件，
@@ -512,18 +731,30 @@ fn run_capture(
         log::warn!("screenshot: set_focus failed: {}", error);
     }
 
-    // X11 下 WM 可能延迟授予焦点，补一次
-    #[cfg(target_os = "linux")]
-    {
-        std::thread::sleep(Duration::from_millis(50));
-        if !window.is_focused().unwrap_or(false) {
+    // 浮层还开着时，个别 WM 会把焦点留在浮层上：确认截图窗口真的拿到前台，
+    // 否则键盘会进启动器输入框，Esc 还会把浮层关掉
+    ensure_shot_focus(&window);
+
+    Ok(())
+}
+
+/// 确认截图窗口拿到前台：失败时重试几次，仍失败只记日志（点击画布可自愈）
+fn ensure_shot_focus(window: &tauri::WebviewWindow) {
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let mut retries = 0;
+    while !window.is_focused().unwrap_or(false) {
+        if Instant::now() >= deadline {
+            log::warn!("screenshot: shot window could not take focus");
+            return;
+        }
+        if retries < 3 {
+            retries += 1;
             if let Err(error) = window.set_focus() {
                 log::warn!("screenshot: retry set_focus failed: {}", error);
             }
         }
+        std::thread::sleep(Duration::from_millis(20));
     }
-
-    Ok(())
 }
 
 /// 创建或复用截图窗口；返回值第二项表示是否是本次新建
@@ -663,6 +894,55 @@ mod tests {
         };
         assert!(clip_windows_to_monitor(&[rect(1915, 100, 100, 100)], &monitor).is_empty());
         assert!(clip_windows_to_monitor(&[rect(0, 0, 1920, 4)], &monitor).is_empty());
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 浮层参与判定要求稳定显示且与显示器相交() {
+        let monitor = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let panel = rect(640, 200, 640, 480);
+
+        // 稳定显示且在采集显示器内：参与
+        assert!(overlay_participates(
+            OverlayState::Shown,
+            Some(panel),
+            &monitor
+        ));
+        // 动画中：不参与（半透明面板 + Hiding 之后还有焦点恢复）
+        assert!(!overlay_participates(
+            OverlayState::Showing,
+            Some(panel),
+            &monitor
+        ));
+        assert!(!overlay_participates(
+            OverlayState::Hiding,
+            Some(panel),
+            &monitor
+        ));
+        assert!(!overlay_participates(
+            OverlayState::Hidden,
+            Some(panel),
+            &monitor
+        ));
+        // 浮层在另一块显示器：不在冻结画面里，不参与
+        assert!(!overlay_participates(
+            OverlayState::Shown,
+            Some(rect(2560, 200, 640, 480)),
+            &monitor
+        ));
+        // 只露出不到 8px：视作不参与
+        assert!(!overlay_participates(
+            OverlayState::Shown,
+            Some(rect(-636, 200, 640, 480)),
+            &monitor
+        ));
+        // 拿不到矩形：不参与
+        assert!(!overlay_participates(OverlayState::Shown, None, &monitor));
     }
 
     #[test]

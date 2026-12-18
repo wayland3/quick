@@ -40,12 +40,43 @@ pub async fn app_index_rebuild(app: tauri::AppHandle) -> Result<AppIndexRebuildR
     Ok(AppIndexRebuildResult { count })
 }
 
+/// 启动器结果总条数：计算 / 应用 / 本地翻译 / 搜索共享
+const TOTAL_LAUNCHER_ITEMS: usize = 10;
+/// 搜索引擎上限（与设置校验一致）
+const MAX_SEARCH_ENGINES: usize = 3;
+/// 预算被工具行占满时，应用至少保留的条数
+const MIN_APP_ITEMS: usize = 3;
+
+/// 应用可占的条数：先给计算 / 本地翻译 / 搜索留位
+///
+/// 整句翻译行不在这个预算里，出现时作为额外的第 11 行。
+fn compute_apps_cap(utility_cost: usize) -> usize {
+    TOTAL_LAUNCHER_ITEMS
+        .saturating_sub(utility_cost)
+        .max(MIN_APP_ITEMS)
+}
+
+/// 是否追加「浏览器翻译」行
+///
+/// 只在开关开启、未命中计算、本地词典未命中、输入像句子时出现：
+/// 命中本地词典时已有本地翻译行，不重复；单词/短语继续走本地词典与搜索。
+fn web_translate_visible(enabled: bool, calc_hit: bool, local_hit: bool, query: &str) -> bool {
+    let trimmed = query.trim();
+    enabled
+        && !calc_hit
+        && !local_hit
+        && !trimmed.is_empty()
+        && trimmed.chars().count() <= crate::services::translate::MAX_WEB_TRANSLATE_CHARS
+        && crate::services::translate::looks_like_sentence(trimmed)
+}
+
 /// 查询启动器结果
 #[tauri::command]
 pub async fn launcher_query(
     app: tauri::AppHandle,
     query: String,
     limit: Option<usize>,
+    from_prefill: Option<bool>,
 ) -> Result<LauncherQueryResult, AppError> {
     let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
 
@@ -72,14 +103,28 @@ pub async fn launcher_query(
         .await
         .map_err(|error| AppError::Internal(format!("launcher cache join failed: {}", error)))??;
 
+    let calc_enable = settings.calc_enabled;
     let translate_enable = settings.translate_enabled;
+    let translate_web_enable = settings.translate_web_enabled;
     let search_enable = settings.search_enabled;
     let app_limit = settings.launcher_app_limit as usize;
     let search_engines = settings.search_engines.clone();
 
+    // 计算器：命中时置顶，并抑制翻译/搜索行（保证 Enter 默认复制结果）。
+    // 划词预填的文本往往是电话/日期/编号，用户编辑后才参与计算。
+    let calc = if calc_enable && !from_prefill.unwrap_or(false) {
+        crate::services::calc::evaluate(&query)
+    } else {
+        None
+    };
+    if let Some(calc) = &calc {
+        log::debug!("launcher calc hit: {} = {}", calc.expression, calc.value);
+    }
+    let calc_hit = calc.is_some();
+
     // 获取翻译服务引用（在 spawn_blocking 外）
-    // 先在闭包外完成翻译查询，避免生命周期问题
-    let local_translation = if translate_enable && !query.trim().is_empty() {
+    // 先在闭包外完成翻译查询，避免生命周期问题；命中计算时跳过词典查询
+    let local_translation = if translate_enable && !calc_hit && !query.trim().is_empty() {
         let translate_service = app.try_state::<crate::services::translate::TranslateService>();
         translate_service.and_then(|service| {
             service.translate(&query).map(|t| {
@@ -92,21 +137,30 @@ pub async fn launcher_query(
         None
     };
 
+    // 整句翻译只给浏览器入口：本地词典命中时已有本地翻译行，不重复出两条
+    let web_translate = web_translate_visible(
+        translate_web_enable,
+        calc_hit,
+        local_translation.is_some(),
+        &query,
+    );
+
     let result = tauri::async_runtime::spawn_blocking(move || {
-        // 计算各部分配额：应用+翻译+搜索 ≤ 10
-        let total_limit: usize = 10;
-        let translate_cost = if translate_enable { 1 } else { 0 };
-        let search_cost = if search_enable {
-            search_engines.len()
+        use crate::models::{LauncherItem, LauncherKind};
+
+        // 计算 / 应用 / 本地翻译 / 搜索共享 10 条；整句翻译作为额外一行，不占预算
+        let calc_cost = if calc_hit { 1 } else { 0 };
+        // 本地词典命中才真正出一行，未命中不再白扣一个位置
+        let translate_cost = usize::from(local_translation.is_some());
+        let search_cost = if search_enable && !calc_hit {
+            search_engines.len().min(MAX_SEARCH_ENGINES)
         } else {
             0
         };
-        let apps_cap = total_limit
-            .saturating_sub(translate_cost + search_cost)
-            .max(3);
+        let apps_cap = compute_apps_cap(calc_cost + translate_cost + search_cost);
         let apps_limit = app_limit.min(apps_cap).min(limit);
 
-        let mut items = ranking::rank_apps(
+        let mut apps = ranking::rank_apps(
             &query,
             snapshot.rows.as_slice(),
             snapshot.usage.as_ref(),
@@ -115,17 +169,28 @@ pub async fn launcher_query(
         );
         // icon 存的是缓存相对路径，前端 convertFileSrc 需要绝对路径
         if let Some(data_dir) = db_path.parent() {
-            for item in items.iter_mut() {
+            for item in apps.iter_mut() {
                 if let Some(relative) = &item.icon {
                     item.icon = Some(data_dir.join(relative).to_string_lossy().into_owned());
                 }
             }
         }
 
-        // 追加翻译和搜索兜底（仅在查询非空时）
-        if !query.trim().is_empty() {
-            use crate::models::{LauncherItem, LauncherKind};
+        let mut items: Vec<LauncherItem> = Vec::with_capacity(apps.len() + 3);
+        if let Some(calc) = calc {
+            items.push(LauncherItem {
+                key: format!("calc:{}", calc.expression),
+                title: calc.value,
+                subtitle: Some("复制计算结果".to_string()),
+                kind: LauncherKind::Calc,
+                icon: None,
+                score: 1.0,
+            });
+        }
+        items.extend(apps);
 
+        // 追加翻译和搜索兜底（仅在查询非空且未命中计算时）
+        if !calc_hit && !query.trim().is_empty() {
             // 本地翻译（translate_enable 控制）
             if translate_enable {
                 if let Some(definitions) = &local_translation {
@@ -140,9 +205,25 @@ pub async fn launcher_query(
                 }
             }
 
+            // 浏览器翻译（translate_web_enabled 控制）：整句交给 Google 翻译
+            if web_translate {
+                let target = match crate::services::translate::detect_language(&query) {
+                    crate::services::translate::TranslateDirection::EnToZh => "翻译成中文",
+                    crate::services::translate::TranslateDirection::ZhToEn => "翻译成英文",
+                };
+                items.push(LauncherItem {
+                    key: format!("translate-web:{}", query.trim()),
+                    title: "Google 翻译".to_string(),
+                    subtitle: Some(format!("{} · 在浏览器中打开", target)),
+                    kind: LauncherKind::TranslateWeb,
+                    icon: None,
+                    score: 0.0,
+                });
+            }
+
             // 搜索引擎（search_enable 控制）
             if search_enable {
-                for (index, engine) in search_engines.iter().enumerate() {
+                for (index, engine) in search_engines.iter().enumerate().take(MAX_SEARCH_ENGINES) {
                     items.push(LauncherItem {
                         key: format!("search:{}:{}", index, query.trim()),
                         title: engine.name.clone(),
@@ -240,6 +321,11 @@ pub async fn launcher_execute(
 ) -> Result<(), AppError> {
     let keep_open = keep_open.unwrap_or(false);
 
+    // 处理浏览器翻译行（打开 Google 翻译）
+    if key.starts_with("translate-web:") {
+        return execute_web_translate(&app, &key).await;
+    }
+
     // 处理翻译行（复制释义到剪贴板）
     if key.starts_with("translate:") {
         return execute_translate(&app, &key, keep_open).await;
@@ -250,6 +336,11 @@ pub async fn launcher_execute(
         return execute_search(&app, &key).await;
     }
 
+    // 处理计算行（复制结果到剪贴板）
+    if key.starts_with("calc:") {
+        return execute_calc(&app, &key, keep_open).await;
+    }
+
     let guard = app.state::<LaunchGuard>();
     if !guard.try_begin(&key) {
         log::debug!("launcher execute deduped (already launching): key={}", key);
@@ -258,6 +349,23 @@ pub async fn launcher_execute(
     let result = execute_launch(app.clone(), window, key.clone(), keep_open).await;
     guard.finish(&key);
     result
+}
+
+/// 执行浏览器翻译：按原文重新判方向，拼 Google 翻译 URL 并打开
+///
+/// 清空浮层交给失焦：浏览器接管前台后浮层自动隐藏，与搜索行一致。
+async fn execute_web_translate(app: &tauri::AppHandle, key: &str) -> Result<(), AppError> {
+    let query = key.strip_prefix("translate-web:").unwrap_or_default();
+    let url = crate::services::translate::build_google_translate_url(query)
+        .ok_or_else(|| AppError::LaunchFailed("无法生成翻译链接".to_string()))?;
+
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|e| AppError::Internal(format!("打开浏览器失败：{}", e)))?;
+
+    log::info!("web translate opened in browser: {}", url);
+    Ok(())
 }
 
 /// 执行翻译：复制释义到剪贴板
@@ -286,14 +394,48 @@ async fn execute_translate(
         }
     }
 
-    // 根据 keep_open 决定是否隐藏浮层
+    // 复制后焦点回到原窗口，便于直接粘贴
     if !keep_open {
-        if let Some(window) = app.get_webview_window("overlay") {
-            let _ = window.hide();
-        }
+        hide_overlay_after_copy(app);
     }
 
     Ok(())
+}
+
+/// 执行计算：重新求值后复制结果到剪贴板
+///
+/// 不信任前端传来的结果，`calc:` key 只带归一化表达式。
+async fn execute_calc(app: &tauri::AppHandle, key: &str, keep_open: bool) -> Result<(), AppError> {
+    let expression = key.strip_prefix("calc:").unwrap_or_default();
+    let result = crate::services::calc::evaluate(expression)
+        .ok_or_else(|| AppError::LaunchFailed("算式无法计算".to_string()))?;
+
+    crate::platform::clipboard::write_clipboard_content(
+        &crate::platform::clipboard::ClipboardContent::Text(result.value.clone()),
+    )?;
+    log::info!(
+        "calc copied to clipboard: {} = {}",
+        result.expression,
+        result.value
+    );
+
+    // 复制后焦点回到原窗口，便于直接粘贴
+    if !keep_open {
+        hide_overlay_after_copy(app);
+    }
+
+    Ok(())
+}
+
+/// 复制类结果执行后收起浮层：恢复焦点到原窗口，便于直接粘贴。
+fn hide_overlay_after_copy(app: &tauri::AppHandle) {
+    if let Some(manager) = app.try_state::<OverlayManager>() {
+        if let Some(webview) = app.get_webview_window("overlay") {
+            if let Err(error) = manager.hide(&webview, HideReason::UserCommand) {
+                log::warn!("hide overlay after copy failed: {}", error);
+            }
+        }
+    }
 }
 
 /// 执行搜索：打开浏览器
@@ -512,7 +654,39 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_launch_target, LaunchGuard};
+    use super::{compute_apps_cap, validate_launch_target, web_translate_visible, LaunchGuard};
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 应用配额给工具行留位且至少保留三个() {
+        // 计算 / 本地翻译 / 搜索各占 1 条（搜索最多 3）
+        assert_eq!(compute_apps_cap(0), 10);
+        assert_eq!(compute_apps_cap(1), 9);
+        assert_eq!(compute_apps_cap(3), 7);
+        // 预算被占满时兜底 3 个应用
+        assert_eq!(compute_apps_cap(7), 3);
+        assert_eq!(compute_apps_cap(12), 3);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 浏览器翻译行只在句子且本地未命中时出现() {
+        // 整句 + 本地未命中 → 出现
+        assert!(web_translate_visible(true, false, false, "how are you"));
+        assert!(web_translate_visible(true, false, false, "今天天气怎么样"));
+        // 本地词典命中：已有本地翻译行，不重复
+        assert!(!web_translate_visible(true, false, true, "how are you"));
+        // 单词 / 中文词：不当作句子
+        assert!(!web_translate_visible(true, false, false, "chrome"));
+        assert!(!web_translate_visible(true, false, false, "你好"));
+        // 命中计算：计算行独占
+        assert!(!web_translate_visible(true, true, false, "1+2"));
+        // 开关关闭 / 空输入 / 超长输入
+        assert!(!web_translate_visible(false, false, false, "how are you"));
+        assert!(!web_translate_visible(true, false, false, "   "));
+        let long = "word ".repeat(80); // 400 字符
+        assert!(!web_translate_visible(true, false, false, &long));
+    }
 
     #[test]
     #[allow(non_snake_case)]

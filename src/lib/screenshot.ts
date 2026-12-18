@@ -153,6 +153,18 @@ export function windowAt(point: Point, windows: Rect[]): Rect | null {
 }
 
 /**
+ * 首帧悬停种子：光标命中的窗口；光标未知或落在桌面空白回退整个视口
+ *
+ * 光标和窗口矩形都必须是当前渲染视口的 CSS px。视口尺寸变化后可以用同一函数
+ * 重新播种，避免沿用旧尺寸算出的高亮框。
+ */
+export function seedHoverRect(cursor: Point | null, windows: Rect[], viewport: Size): Rect {
+  const full = { x: 0, y: 0, width: viewport.width, height: viewport.height };
+  if (!cursor) return full;
+  return windowAt(cursor, windows) ?? full;
+}
+
+/**
  * 单击选区：命中窗口取窗口矩形；桌面空白回退整个显示器
  *
  * 单击与拖拽的判定在调用方完成（见 `isClickGesture`）。后端已按显示器裁剪过

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { ipc } from '../lib/ipc';
 import type { HotkeyProbeResult } from '../lib/ipc';
@@ -331,6 +331,26 @@ function LauncherTab({
       </h2>
       
       <div className="space-y-8">
+        {/* 计算器 */}
+        <div className="flex items-start justify-between gap-6">
+          <div className="flex-1">
+            <div className="text-sm font-medium text-[var(--text)]">计算器</div>
+            <div className="mt-1 text-xs text-[var(--text-muted)]">
+              输入算式时在启动器中显示计算结果
+            </div>
+          </div>
+          <label className="relative inline-flex cursor-pointer items-center">
+            <input
+              type="checkbox"
+              aria-label="计算器"
+              checked={settings.calc_enabled}
+              onChange={(e) => onUpdate('calc_enabled', e.target.checked)}
+              className="peer sr-only"
+            />
+            <div className="peer h-6 w-11 rounded-full bg-[var(--surface-active)] after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:border after:border-[var(--border)] after:bg-white after:transition-all after:content-[''] peer-checked:bg-[var(--accent)] peer-checked:after:translate-x-full peer-checked:after:border-white"></div>
+          </label>
+        </div>
+
         {/* 翻译 */}
         <div className="flex items-start justify-between gap-6">
           <div className="flex-1">
@@ -344,6 +364,26 @@ function LauncherTab({
               type="checkbox"
               checked={settings.translate_enabled}
               onChange={(e) => onUpdate('translate_enabled', e.target.checked)}
+              className="peer sr-only"
+            />
+            <div className="peer h-6 w-11 rounded-full bg-[var(--surface-active)] after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:border after:border-[var(--border)] after:bg-white after:transition-all after:content-[''] peer-checked:bg-[var(--accent)] peer-checked:after:translate-x-full peer-checked:after:border-white"></div>
+          </label>
+        </div>
+
+        {/* 在线翻译 */}
+        <div className="flex items-start justify-between gap-6">
+          <div className="flex-1">
+            <div className="text-sm font-medium text-[var(--text)]">在线翻译</div>
+            <div className="mt-1 text-xs text-[var(--text-muted)]">
+              整句翻译时在浏览器中打开 Google 翻译（只在输入像句子时出现）
+            </div>
+          </div>
+          <label className="relative inline-flex cursor-pointer items-center">
+            <input
+              type="checkbox"
+              aria-label="在线翻译"
+              checked={settings.translate_web_enabled}
+              onChange={(e) => onUpdate('translate_web_enabled', e.target.checked)}
               className="peer sr-only"
             />
             <div className="peer h-6 w-11 rounded-full bg-[var(--surface-active)] after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:border after:border-[var(--border)] after:bg-white after:transition-all after:content-[''] peer-checked:bg-[var(--accent)] peer-checked:after:translate-x-full peer-checked:after:border-white"></div>
@@ -409,6 +449,9 @@ type CommandEditState =
 
 const COMMAND_INPUT_CLASS =
   'w-full rounded-sm border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none';
+
+/** 执行内容输入框自动增高的上限（px）：超过后在框内滚动，避免撑爆设置页 */
+const COMMAND_TEMPLATE_MAX_HEIGHT = 320;
 
 const COMMAND_MONO_STYLE = {
   fontFamily: "'JetBrains Mono', 'Cascadia Mono', Consolas, monospace",
@@ -665,6 +708,15 @@ function CommandEditor({
   onCancel: () => void;
 }) {
   const canSave = Boolean(value.name.trim() && value.template.trim()) && !pending;
+  const templateRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // 执行内容变长时向下增高；到上限后改为框内滚动，避免长模板只能看到两行
+  useLayoutEffect(() => {
+    const element = templateRef.current;
+    if (!element) return;
+    element.style.height = 'auto';
+    element.style.height = `${Math.min(element.scrollHeight, COMMAND_TEMPLATE_MAX_HEIGHT)}px`;
+  }, [value.template]);
 
   // Esc 用窗口级捕获监听，而不是依赖事件冒泡到容器：
   // 只要编辑器还开着，焦点在页面任何位置都能取消，避免提示可见却按不动的观感。
@@ -700,6 +752,7 @@ function CommandEditor({
         className={COMMAND_INPUT_CLASS}
       />
       <textarea
+        ref={templateRef}
         aria-label="执行内容"
         value={value.template}
         onChange={(event) => onChange({ ...value, template: event.target.value })}
@@ -707,7 +760,7 @@ function CommandEditor({
         rows={2}
         maxLength={MAX_COMMAND_TEMPLATE_BYTES}
         disabled={pending}
-        className={`${COMMAND_INPUT_CLASS} min-h-[2.75rem] resize-y text-xs`}
+        className={`${COMMAND_INPUT_CLASS} min-h-[2.75rem] max-h-[320px] resize-none overflow-y-auto text-xs`}
         style={COMMAND_MONO_STYLE}
       />
       {error && <div className="text-xs text-[var(--danger)]">{error}</div>}

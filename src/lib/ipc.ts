@@ -200,8 +200,16 @@ export const ipc = {
     return invokeWrapper<AppIndexRebuildResult>('app_index_rebuild');
   },
 
-  async launcherQuery(query: string, limit?: number): Promise<LauncherQueryResult> {
-    return invokeWrapper<LauncherQueryResult>('launcher_query', { query, limit });
+  async launcherQuery(
+    query: string,
+    limit?: number,
+    fromPrefill?: boolean,
+  ): Promise<LauncherQueryResult> {
+    return invokeWrapper<LauncherQueryResult>('launcher_query', {
+      query,
+      limit,
+      fromPrefill,
+    });
   },
 
   async launcherExecute(key: string, keepOpen?: boolean): Promise<void> {

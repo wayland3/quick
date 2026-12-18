@@ -71,6 +71,11 @@ pub async fn overlay_show(app: tauri::AppHandle, payload: ShowPayload) -> Result
 
 #[tauri::command]
 pub async fn overlay_hide(app: tauri::AppHandle) -> Result<(), AppError> {
+    // 截图期间浮层是冻结画面的一部分：Esc 等路径不能把它关掉（会卸载面板、丢输入）
+    if crate::services::screenshot::is_active(&app) {
+        log::debug!("overlay_hide ignored during screenshot");
+        return Ok(());
+    }
     let webview = get_overlay_window(&app)?;
     let overlay_manager = app.state::<OverlayManager>();
     overlay_manager.hide(&webview, HideReason::UserCommand)

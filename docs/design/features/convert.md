@@ -41,7 +41,7 @@ pub struct ConvertItem {
 - `convert_query(input) -> ConvertQueryResult`
 - `convert_copy(value) -> ()`
 
-划词预填：从隐藏状态按热键时读取选区（Linux 显示后异步、Windows 显示前 80ms 预算），读到后发送 `convert://prefill` 事件；过期结果丢弃，不覆盖用户输入。`convert_query` 的设置读内存 `SettingsCache`，不再每次打开数据库。
+划词预填：从隐藏状态按热键时读取选区（Linux 显示后异步、Windows 显示前 150ms 预算：UIA 30ms + 复制回退 120ms），读到后发送 `convert://prefill` 事件；过期结果丢弃，不覆盖用户输入。`convert_query` 的设置读内存 `SettingsCache`，不再每次打开数据库。
 
 ### 3.1 热键重启（链式转换）
 
@@ -67,7 +67,7 @@ pub struct ConvertItem {
 2. `GetFocusedElement` 取焦点元素
 3. 向上最多 8 层祖先找 `TextPattern`
 4. `GetSelection` → `GetText`
-5. 500ms 超时，失败返回 None
+5. 超时由调用方给定：热键预读只给 30ms 切片（给回退留时间），超时返回 None，线程在后台自行收尾
 
 ### 4.3 Linux X11
 
@@ -82,6 +82,8 @@ UIA 失败后，若设置开启且满足前置条件（非提权窗口、不在�
 3. 等待剪贴板变化（350ms）
 4. 读取文本
 5. 还原剪贴板
+
+预算：热键预读总共 150ms，UIA 最多 30ms，回退拿剩下的约 120ms。回退必须在预算内完成，否则浮层会先弹出并抢走前台，Ctrl+C 落空（日志 `fallback join timeout, detached` → `fallback wait timeout`）。
 
 配套：PasteSuppression 抑制自身监听、paste_guard 互斥、迟到写入复查。
 

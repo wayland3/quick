@@ -197,3 +197,219 @@
 - Windows `npm run verify` 全绿；Linux X11 窗口枚举真机手测通过
 
 交叉评审：设计由本会话模型产出（2026-12-17），只读评审代理结论 PASS WITH CHANGES；已修正单击/工具规则矛盾、双击意外复制、4–8px 死区、前端重复 8px 单位阈值、`toViewportRect` 取整导致的 1px 偏差，并补 `ScreenshotPayload` IPC 契约测试。
+
+### T-708 启动器计算器
+
+**状态**：✅ 已完成（2026-12-18）
+
+**目标**：启动器输入算式时直接显示计算结果，Enter 复制结果并关闭。
+
+**规格**：`docs/product/features/launcher.md` §计算器
+**设计**：`docs/design/features/launcher.md` §1.1
+
+**范围**
+
+- 算式命中置顶，抑制翻译/搜索行；单数字不触发
+- 四则、括号、乘方、取余/百分号、常用函数与常量，支持全角与 `×÷`
+- Enter 复制并关闭（焦点回原窗口），Ctrl+Enter 复制不关闭
+- 划词预填、电话/日期形状不触发计算
+- 设置「计算器」开关（默认开启）
+
+**切片**
+
+1. [x] **T-708a 求值器**
+   - `services/calc.rs`：归一化、tokenizer、递归下降、结果格式化与单测
+2. [x] **T-708b 查询/执行接线**
+   - 计算行置顶、配额与翻译/搜索抑制；`calc:` key 后端重求值
+   - `launcher_query` 新增 `fromPrefill`，预填不触发计算
+3. [x] **T-708c 前端与设置**
+   - `calc` kind、`=` 徽章、混排不显示分组标签
+   - 设置页「计算器」开关、Settings 契约与前端测试
+4. [x] **T-708d 文档与 verify**
+   - launcher product/design、global、convert、IPC、RELEASE-TEST 同步
+   - `npm run verify` 全绿（204 前端 + 341 Rust）
+
+**验收**
+
+- `12+3*4`、`（1＋2）×3`、`200*10%`、`sqrt(9)+pi` 结果正确
+- 单数字 / 应用名 / 非法表达式 / 电话日期不产生计算行
+- Enter 复制并关闭，Ctrl+Enter 不关闭
+- 关闭「计算器」开关后不再出现计算行
+
+**实现备注**
+
+- 计算行 key 为 `calc:<归一化表达式>`，执行时后端重新求值，不信任前端结果。
+- `launcher_query` 新增 `fromPrefill`，划词预填不触发计算；日期/电话形状另有形状拒绝。
+- 翻译行与计算行共用 `hide_overlay_after_copy`，统一走 `OverlayManager::hide(UserCommand)`，复制后焦点回到原窗口。
+- 补充（2026-12-18）：`[]`、`{}` 及全角形式按圆括号处理，支持教材式嵌套分组。
+
+交叉评审：设计 GLM-5.3-Flash（2026-12-18）第 1 轮 FAIL → 修复预填/日期误判后 PASS，详见 `docs/reviews/T-708-design.md`；实现 GLM-5.3-Flash（2026-12-18）第 1 轮 FAIL → 修复单数字命中后 PASS（L2，2 轮），详见 `docs/reviews/T-708.md`。
+
+### T-709 截图保留主浮层（可被截进画面）
+
+**状态**：🚧 实现完成，待真机手测
+
+**问题**：启动器 / 转换 / 剪贴板打开时按 `Alt+A`，代码先隐藏浮层再采集，用户无法把浮层本身截进画面。
+
+**规格**：`docs/product/features/screenshot.md` §入口 / §流程 / §限制、`docs/product/features/global.md` §热键
+**设计**：`docs/design/features/screenshot.md` §2.1
+
+**范围**
+
+- 浮层稳定显示（`Shown`）且面板与鼠标所在显示器相交 → 不隐藏，留在冻结画面里；截图结束后回到原浮层（输入、转换链保留），焦点在浮层。
+- 浮层面板矩形作为最上层悬停/单击候选（内缩 28 逻辑像素阴影留白）；`json-detail` 一并参与。
+- 筛选条件不满足（`Hiding` / 动画超时 / 跨屏）→ 退回旧行为立即隐藏并发起焦点恢复。
+- 截图期间：浮层失焦不自动隐藏、`overlay_hide` 命令忽略、迟到预填丢弃；保存对话框期间三方（截图窗口 + 浮层 + 详情）一起降级置顶。
+- 点击穿透与置顶复位都有所有权标记，`reset` 兜底。
+
+**切片**
+
+1. [x] **T-709a 参与判定与悬停矩形**
+   - `overlay_participates` / `inset_rect` 纯函数与表驱动测试
+   - `panel_screen_rect`、`json-detail` outer rect 插入 `payload.windows`
+2. [x] **T-709b 生命周期与焦点**
+   - 不再隐藏浮层；`ensure_shot_focus`、失焦回收焦点、`refocus_after_screenshot`
+   - 失焦隐藏 / `overlay_hide` / `deliver_prefill` 的截图期守卫
+   - 点击穿透所有权与保存对话框置顶降级
+3. [x] **T-709c 文档与 verify**
+   - product / design / ARCHITECTURE / pin / RELEASE-TEST 同步；`npm run verify` 全绿（344 Rust）
+4. [ ] **T-709d 真机手测**
+   - 启动器 / 转换 / 剪贴板打开时截图，浮层在画面里且可选中
+   - 复制/保存/`Esc` 后回到浮层，输入与 `Alt+Q` 转换链保留
+   - 跨屏、150%/200%、保存对话框、JSON 详情同开
+
+**验收**
+
+- 浮层打开时按 `Alt+A`，冻结画面与导出 PNG 都包含浮层；结束后焦点在浮层
+- 浮层在别的显示器时行为与旧版一致，不留孤儿浮层
+- 截图期间不会出现浮层被 Esc / 失焦关掉导致输入丢失
+- `npm run verify` 全绿
+
+交叉评审：只读评审代理（2026-12-18）PASS WITH CHANGES（3 BLOCKER / 6 MAJOR），结论已折进实现：跨屏参与规则、焦点抢占自取消、点击穿透所有权、保存对话框置顶、`overlay_hide` 守卫、JSON 详情。详见 `docs/reviews/T-709-design.md`。
+
+### T-710 启动器整句翻译（浏览器）
+
+**状态**：🚧 实现完成，待交叉评审与真机手测
+
+**目标**：本地词典只覆盖词/短语，整句翻译交给浏览器里的 Google 翻译。
+
+**规格**：`docs/product/features/launcher.md`「整句翻译（浏览器）」
+**设计**：`docs/design/features/launcher.md` §1.3.1
+
+**范围**
+
+- 结果顺序：计算 → 应用 → 本地翻译 → 整句翻译 → 搜索引擎。
+- 「像句子」（含空白 / 中文句读 / CJK ≥5）且本地词典未命中、长度 ≤300 时出现；单词继续走本地词典。
+- `Enter` 打开 `translate.google.com`，方向按输入语言（中→英 / 其他→中），不复制、不显式关浮层。
+- 图标：24×24 蓝底 `#1A73E8` + 白色 `文A`，与 Google 搜索 / 百度品牌图标同列。
+- 新开关 `translate_web_enabled`（默认开）。
+
+**切片**
+
+1. [x] **T-710a 判定与 URL**
+   - `services/translate.rs`：`looks_like_sentence`、`build_google_translate_url`、`MAX_WEB_TRANSLATE_CHARS`；`detect_language` 复用 `is_cjk`
+   - `web_translate_visible` 纯函数与表驱动测试
+2. [x] **T-710b 查询 / 执行 / 设置**
+   - `LauncherKind::TranslateWeb`（`translate-web`）、`Settings.translate_web_enabled`
+   - 混合分支插入该行、配额扣除；`execute_web_translate`
+3. [x] **T-710c 前端**
+   - `GoogleTranslateIcon`、`groupLabel`、`hasMixedTypes`、设置开关；组件与契约测试
+4. [x] **T-710d 文档与 verify**
+   - product / design launcher、IPC、RELEASE-TEST；`npm run verify` 全绿（350 Rust + 206 前端）
+5. [ ] **T-710e 真机手测**
+   - 整句英/中两个方向、单词不触发、本地命中不重复、开关关闭、`Ctrl+Enter`
+
+**验收**
+
+- `how are you` / `今天天气怎么样` 出现整句翻译行且浏览器目标语言正确
+- `chrome` / `你好` 不出现；本地词典命中时只有本地翻译行
+- 关闭「在线翻译」后不再出现；`npm run verify` 全绿
+
+**实现备注**
+
+- 配额：本地翻译按实际命中计位；整句翻译不占 10 条预算，作为额外第 11 行；搜索 `min(3)`；应用至少 3 条。`compute_apps_cap` 纯函数 + 测试。
+- 交叉评审：只读评审代理（2026-12-18）PASS WITH CHANGES（1 BLOCKER / 3 MAJOR）。BLOCKER（路径/URL 被当成句子）已修；MAJOR-2（配额盲扣）已按「额外额度」处理；MAJOR-1（多词应用名误伤）与 MAJOR-3（URL 长度）待定，详见 `docs/reviews/T-710-design.md`。
+
+### T-711 Windows 划词回退分段预算
+
+**状态**：🚧 实现完成，待真机验证
+
+**问题**：Windows 预读总预算 80ms 全给 UIA，Ctrl+C 回退只剩几十毫秒；慢机器上钉钉（UIA 不支持）稳定落在 `fallback join timeout, detached`，浮层先弹出并抢走前台，复制落空。
+
+**改动**
+
+- `services/selection.rs`：`HOTKEY_PREFILL_BUDGET` 80 → 150ms；新增 `UIA_READ_SLICE = 30ms`，UIA 只拿切片，回退拿剩下的约 120ms；`uia_slice` 纯函数 + 测试；日志记录切片与剩余预算。
+- `platform/focus.rs` / `platform/selection.rs`：`process_name(pid)` 暴露给日志，`[selection] focused` 增加 `process='…'`，便于区分钉钉/Chrome 等焦点控件。
+- 文档：product/design 的 global / convert / launcher、RELEASE-TEST。
+
+**验收**
+
+- 慢机器钉钉划词能预填，日志 `fallback done in Xms, text N chars`
+- 普通应用预读不变慢（UIA 命中仍是个位数毫秒）
+- 未选中时最多 150ms 后显示浮层，剪贴板被还原
+- `npm run verify` 全绿（349 Rust）
+
+### T-712 命令编辑器自适应高度
+
+**状态**：✅ 已完成（2026-12-18）
+
+**问题**：设置 → 命令 的「执行内容」固定两行高，长模板只能看到开头。
+
+**改动**
+
+- 行内编辑的 textarea 随内容向下增高：`useLayoutEffect` 里先 `height='auto'` 再取 `scrollHeight`，高度取 `min(scrollHeight, 320px)`；到上限后 `overflow-y-auto` 框内滚动。
+- 关闭手动拖拽（`resize-none`），避免拖拽高度被下一次输入覆盖。
+- 组件测试给 `scrollHeight` 打桩，覆盖「按内容增高」与「320px 封顶」；product/design 文档同步。
+
+**验收**
+
+- 长模板完整可见，超过约 320px 后框内滚动
+- `npm run verify` 全绿（351 Rust + 207 前端）
+
+### T-713 日志轮转与去重
+
+**状态**：✅ 已完成（2026-12-18）
+
+**问题**
+
+- `tauri-plugin-log` 默认 targets 已含 `LogDir`，代码又追加同目录 `Folder`，每行日志写两遍，两个 rotator 还会互相删文件。
+- 默认 `max_file_size = 40KB` + `KeepOne`（超限直接删旧文件），日志几小时内就没了；时间戳是 UTC。
+
+**改动**
+
+- `lib.rs`：`.targets([Stdout, Folder])` 覆盖默认值；`max_file_size = 5MB`、`RotationStrategy::KeepSome(3)`、`TimezoneStrategy::UseLocal`。
+- 磁盘上限约 20MB；日志保留 3 份归档，时间戳与本地时间一致。
+- `docs/design/features/global.md` 记录策略与重复写入的原因。
+
+**验收**
+
+- 日志每行只出现一次；时间戳等于本地时间
+- 运行一段时间后 `logs/` 下最多 4 个文件（当前 + 3 份归档），总量 ≤ ~20MB
+
+### T-714 截图首帧悬停闪烁
+
+**状态**：✅ 已完成（2026-12-18）
+
+**问题**：首次截图时先显示整屏，鼠标一动才变成光标所在窗口；复用窗口时还会闪一下上一张截图。
+
+**原因**
+
+- 首帧种子用 `window.innerWidth` 换算，首次创建窗口时 WebView 可能还在 640×480 布局，全屏 resize 后没有重播，高亮停在整屏或错位。
+- 视口变化只重算 `hoverWindowsRef`，不重算 `hover`；只有鼠标移动才会修正。
+- `ui_ready` 在 `img.decode()` 后立刻发送，新图与高亮这一帧不一定已合成。
+
+**改动**
+
+- 光标按整图比例存（`cursorRef`），新增 `seedHover`；视口变化且未选区、鼠标未动过时重新播种。
+- 视口监听改为 `ResizeObserver` + window `resize`；视口 ≤0 时跳过播种。
+- `ui_ready` 在 decode 后等一帧（rAF + 32ms 兜底）再发。
+- 纯函数 `seedHoverRect` + 单测；设计文档同步。
+
+**验收**
+
+- 第一次按 `Alt+A` 即高亮光标所在窗口，不再先整屏再切窗口
+- 连续截图不闪上一张
+- `npm run verify` 全绿（351 Rust + 209 前端）
+
+
+

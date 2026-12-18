@@ -49,15 +49,24 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_log::Builder::new()
-                .target(tauri_plugin_log::Target::new(
-                    tauri_plugin_log::TargetKind::Folder {
+                // 用 targets 覆盖默认值：默认已含 LogDir，再追加一个同目录 Folder
+                // 会让每行日志写两遍，两个 rotator 还会互相删文件
+                .targets([
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Folder {
                         path: dirs::data_local_dir()
                             .unwrap_or_else(|| std::path::PathBuf::from("."))
                             .join("quick")
                             .join("logs"),
                         file_name: Some("quick".to_string()),
-                    },
-                ))
+                    }),
+                ])
+                // 默认 40KB + KeepOne 会在几小时内删掉历史，排查问题拿不到日志。
+                // 单文件 5MB、保留 3 份归档（不含当前文件），磁盘上限约 20MB。
+                .max_file_size(5 * 1024 * 1024)
+                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(3))
+                // 日志时间戳用本地时区，避免和 LastWriteTime / 用户描述对不上
+                .timezone_strategy(tauri_plugin_log::TimezoneStrategy::UseLocal)
                 .level(log::LevelFilter::Info)
                 .build(),
         )
@@ -159,10 +168,20 @@ pub fn run() {
             if matches!(window.label(), "overlay" | "json-detail")
                 && matches!(event, tauri::WindowEvent::Focused(false))
             {
+                // 截图期间浮层留在冻结画面里：失焦是截图窗口接管前台导致的，
+                // 不能按失焦隐藏（否则面板会被卸载、截图结束后回不到原状态）
+                if services::screenshot::is_active(window.app_handle()) {
+                    log::debug!("overlay blur hide skipped during screenshot");
+                    return;
+                }
                 let app = window.app_handle().clone();
                 let revision = app.state::<OverlayManager>().revision();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(80));
+                    // 防御：80ms 内可能已经进入截图
+                    if services::screenshot::is_active(&app) {
+                        return;
+                    }
                     let overlay = app.get_webview_window("overlay");
                     let detail = app.get_webview_window("json-detail");
                     let overlay_focused = overlay

@@ -7,7 +7,14 @@ export interface AppIndexRebuildResult {
 }
 
 /** 结果类型 */
-export type LauncherKind = 'app' | 'file' | 'command' | 'translate' | 'search';
+export type LauncherKind =
+  | 'app'
+  | 'file'
+  | 'command'
+  | 'translate'
+  | 'translate-web'
+  | 'search'
+  | 'calc';
 
 /** 单条启动器结果 */
 export interface LauncherItem {

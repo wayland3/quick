@@ -101,6 +101,66 @@ describe('启动器面板', () => {
     );
   });
 
+  it('计算行置顶并显示等号徽章，混排不显示分组标签', async () => {
+    mockResult({
+      items: [
+        {
+          key: 'calc:2+2',
+          title: '4',
+          subtitle: '复制计算结果',
+          kind: 'calc',
+          icon: null,
+          score: 1,
+        },
+        {
+          key: 'chrome.exe',
+          title: 'Google Chrome',
+          subtitle: null,
+          kind: 'app',
+          icon: null,
+          score: 0.9,
+        },
+      ],
+      hint: null,
+    });
+    const { container } = render(<LauncherPanel />);
+
+    await waitFor(() => expect(screen.getByText('4')).toBeTruthy());
+    const badges = container.querySelectorAll('.qw-row-icon-badge');
+    expect(badges[0]?.textContent).toBe('=');
+    expect(screen.queryByText('计算')).toBeNull();
+    expect(screen.queryByText('应用')).toBeNull();
+  });
+
+  it('Enter 复制计算结果，Ctrl+Enter 保持浮层', async () => {
+    mockResult({
+      items: [
+        {
+          key: 'calc:2+2',
+          title: '4',
+          subtitle: '复制计算结果',
+          kind: 'calc',
+          icon: null,
+          score: 1,
+        },
+      ],
+      hint: null,
+    });
+    render(<LauncherPanel />);
+
+    await waitFor(() => expect(screen.getByText('4')).toBeTruthy());
+    const input = screen.getByLabelText('搜索应用');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() =>
+      expect(ipc.launcherExecute).toHaveBeenCalledWith('calc:2+2', false),
+    );
+
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+    await waitFor(() =>
+      expect(ipc.launcherExecute).toHaveBeenCalledWith('calc:2+2', true),
+    );
+  });
+
   it('有图标的条目渲染图标，无图标回退占位符号', async () => {
     mockResult({
       items: [
@@ -177,6 +237,36 @@ describe('启动器面板', () => {
     expect([...badges].map((badge) => badge.textContent)).toEqual(['译', 'D']);
   });
 
+  it('浏览器翻译行使用品牌图标，回车执行 translate-web key', async () => {
+    mockResult({
+      items: [
+        {
+          key: 'translate-web:how are you',
+          title: 'Google 翻译',
+          subtitle: '翻译成中文 · 在浏览器中打开',
+          kind: 'translate-web',
+          icon: null,
+          score: 0,
+        },
+      ],
+      hint: null,
+    });
+    const { container } = render(<LauncherPanel />);
+
+    await waitFor(() => expect(screen.getByText('Google 翻译')).toBeTruthy());
+    // 品牌图标（24×24 svg），不是本地翻译的实心徽章
+    const brand = container.querySelector('svg.qw-row-brand');
+    expect(brand?.getAttribute('width')).toBe('24');
+    expect(container.querySelector('.qw-row-icon-badge')).toBeNull();
+    // 混排工具行：不显示分组标签
+    expect(screen.queryByText('翻译')).toBeNull();
+
+    fireEvent.keyDown(screen.getByLabelText('搜索应用'), { key: 'Enter' });
+    await waitFor(() =>
+      expect(ipc.launcherExecute).toHaveBeenCalledWith('translate-web:how are you', false),
+    );
+  });
+
   it('打开失败时底部显示错误且面板保留', async () => {
     vi.mocked(ipc.launcherExecute).mockRejectedValue(
       new Error('无法打开该应用，请确认它仍然安装'),
@@ -205,7 +295,7 @@ describe('启动器面板', () => {
     expect(input.value).toBe('machine learning');
     expect(onPrefillConsumed).toHaveBeenCalledTimes(1);
     await waitFor(() =>
-      expect(ipc.launcherQuery).toHaveBeenLastCalledWith('machine learning', 12),
+      expect(ipc.launcherQuery).toHaveBeenLastCalledWith('machine learning', 12, true),
     );
   });
 

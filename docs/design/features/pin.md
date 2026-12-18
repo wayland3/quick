@@ -43,7 +43,7 @@ Destroyed → 删状态（兜底）
 
 ## 5. 与截图集成
 
-- `ScreenshotManager::prepare` 在隐藏浮层之后、启动采集线程之前调用 `PinManager::hide_all`。
+- `ScreenshotManager::prepare` 在确定浮层是否参与冻结画面之后、启动采集线程之前调用 `PinManager::hide_all`。贴图永远不参与冻结画面。
 - 截图结束（`apply`）与失败兜底（`reset`）调用 `show_all`。
 - `hide_all` 只在存在已显示贴图时置位 `hidden_by_screenshot`；`show_all` 只在置位时恢复，避免每次截图都无谓地 raise 贴图、抢焦点。
 - 恢复顺序：隐藏截图窗口 → 恢复贴图 → 恢复焦点，保证最终前台仍是用户原来的窗口。

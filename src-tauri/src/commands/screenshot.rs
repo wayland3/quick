@@ -117,7 +117,26 @@ pub async fn screenshot_set_modal(app: tauri::AppHandle, active: bool) -> Result
         if let Err(error) = window.set_always_on_top(!active) {
             log::warn!("screenshot_set_modal: set_always_on_top failed: {}", error);
         }
-        if !active {
+    }
+    // 浮层/详情同样是 topmost：不一起降级会压在原生对话框上面，变成「看不见的模态」
+    for label in ["overlay", crate::services::jsondetail::DETAIL_WINDOW_LABEL] {
+        let Some(window) = app.get_webview_window(label) else {
+            continue;
+        };
+        if !window.is_visible().unwrap_or(false) {
+            continue;
+        }
+        if let Err(error) = window.set_always_on_top(!active) {
+            log::warn!(
+                "screenshot_set_modal: {} set_always_on_top failed: {}",
+                label,
+                error
+            );
+        }
+    }
+    if !active {
+        // 先恢复截图窗口置顶再聚焦，保证它仍压在浮层之上
+        if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
             if let Err(error) = window.set_focus() {
                 log::warn!("screenshot_set_modal: restore focus failed: {}", error);
             }

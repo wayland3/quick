@@ -11,6 +11,7 @@ import {
   normalizeSelection,
   pointInRect,
   resizeSelection,
+  seedHoverRect,
   selectionFromClick,
   selectionLabel,
   toCropRect,
@@ -290,6 +291,7 @@ export function ScreenshotOverlay() {
 
   const shotIdRef = useRef(0);
   const imgRef = useRef<HTMLImageElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragRef = useRef<Drag | null>(null);
   const draftRef = useRef<Shape | null>(null);
@@ -298,6 +300,10 @@ export function ScreenshotOverlay() {
   const shotRef = useRef<ScreenshotPayload | null>(null);
   const hoverRef = useRef<Rect | null>(null);
   const hoverWindowsRef = useRef<Rect[]>([]);
+  /** 光标相对整图的 0..1 比例：视口尺寸变化后仍能换算回正确位置 */
+  const cursorRef = useRef<Point | null>(null);
+  /** 用户是否真的移动过鼠标；移动过就不再覆盖他选中的悬停目标 */
+  const pointerMovedRef = useRef(false);
   const busyRef = useRef(false);
   /** 本次手势是否从已有选区内部按下：双击复制只在这种情况下生效 */
   const selectionGestureRef = useRef<'new' | 'existing'>('new');
@@ -398,6 +404,30 @@ export function ScreenshotOverlay() {
     [viewport.width, viewport.height],
   );
 
+  /**
+   * 按给定视口重算窗口矩形，并用光标比例重新播种悬停
+   *
+   * 光标存的是相对整图的比例，因此 640×480 → 全屏这类视口变化后仍能换算回
+   * 正确位置；窗口显示后调用它就能修正第一帧按旧尺寸算出的高亮。
+   */
+  const seedHover = useCallback(
+    (payload: ScreenshotPayload, width: number, height: number) => {
+      const safeWidth = Math.max(1, width);
+      const safeHeight = Math.max(1, height);
+      const windows = hoverWindowsInViewport(payload, safeWidth, safeHeight);
+      hoverWindowsRef.current = windows;
+      const cursor = cursorRef.current;
+      setHoverRect(
+        seedHoverRect(
+          cursor ? { x: cursor.x * safeWidth, y: cursor.y * safeHeight } : null,
+          windows,
+          { width: safeWidth, height: safeHeight },
+        ),
+      );
+    },
+    [setHoverRect],
+  );
+
   const resetInteraction = useCallback(() => {
     setSelection(null);
     selectionRef.current = null;
@@ -427,23 +457,22 @@ export function ScreenshotOverlay() {
       setShot(payload);
       setSrc(`data:image/png;base64,${payload.png_base64}`);
 
-      // 窗口矩形与光标种子都按视口换算；图像铺满视口，两者比例一致
-      const width = Math.max(1, window.innerWidth);
-      const height = Math.max(1, window.innerHeight);
-      const windows = hoverWindowsInViewport(payload, width, height);
-      hoverWindowsRef.current = windows;
-
+      // 光标按整图比例保存：后续视口变化（首帧全屏、缩放）仍能换算回正确位置
+      cursorRef.current = payload.cursor
+        ? {
+            x: payload.cursor.x / Math.max(1, payload.width),
+            y: payload.cursor.y / Math.max(1, payload.height),
+          }
+        : null;
+      pointerMovedRef.current = false;
       resetInteraction();
 
-      const scaleX = payload.width / width;
-      const scaleY = payload.height / height;
-      const hit = payload.cursor
-        ? windowAt(
-            { x: payload.cursor.x / scaleX, y: payload.cursor.y / scaleY },
-            windows,
-          )
-        : null;
-      setHoverRect(hit ?? { x: 0, y: 0, width, height });
+      // 首次创建窗口时 WebView 可能还在 640×480 布局里；先用当前视口播种，
+      // 等 ResizeObserver/resize 把真实视口写进 state 后再由 effect 重新播种。
+      // 隐藏窗口可能报 0 尺寸，这时留给视口 effect 播种，避免算出 1px 的假整屏。
+      if (window.innerWidth > 0 && window.innerHeight > 0) {
+        seedHover(payload, window.innerWidth, window.innerHeight);
+      }
     };
 
     ipc.screenshotPayload(0).then(apply).catch((reason) => setError(errorMessage(reason)));
@@ -461,24 +490,48 @@ export function ScreenshotOverlay() {
       disposed = true;
       unlisten.then((fn) => fn());
     };
-  }, [resetInteraction, setHoverRect]);
+  }, [resetInteraction, seedHover]);
 
+  // 视口监听：ResizeObserver 兜底「首次创建时全屏 resize 早于 window resize 监听器」
+  // 的情况，保证 state 里最终是真实渲染尺寸
   useEffect(() => {
-    const onResize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    const element = rootRef.current;
+    const update = () => {
+      const width = element?.clientWidth || window.innerWidth;
+      const height = element?.clientHeight || window.innerHeight;
+      // 隐藏 / 尚未布局时保留旧值，等真实尺寸出现再更新
+      if (!width || !height) return;
+      setViewport((prev) =>
+        prev.width === width && prev.height === height ? prev : { width, height },
+      );
+    };
+    update();
+    window.addEventListener('resize', update);
+    let observer: ResizeObserver | null = null;
+    if (element && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(update);
+      observer.observe(element);
+    }
+    return () => {
+      window.removeEventListener('resize', update);
+      observer?.disconnect();
+    };
   }, []);
 
-  // 视口 / 截图变化时重算窗口矩形；悬停位置在下次鼠标移动时自然修正
+  // 视口 / 截图变化时重算窗口矩形；还没选区、鼠标也没动过时重新播种悬停，
+  // 让首帧就显示光标所在窗口，而不是先整屏再被鼠标修正
   useEffect(() => {
     const currentShot = shotRef.current;
     if (!currentShot) return;
-    hoverWindowsRef.current = hoverWindowsInViewport(
-      currentShot,
-      Math.max(1, viewport.width),
-      Math.max(1, viewport.height),
-    );
-  }, [shot, viewport.width, viewport.height]);
+    // 隐藏 / 尚未布局时不播种：等 ResizeObserver 给出真实尺寸，避免 1px 假整屏
+    if (viewport.width <= 0 || viewport.height <= 0) return;
+    const width = viewport.width;
+    const height = viewport.height;
+    hoverWindowsRef.current = hoverWindowsInViewport(currentShot, width, height);
+    if (!selectionRef.current && !pointerMovedRef.current) {
+      seedHover(currentShot, width, height);
+    }
+  }, [shot, viewport.width, viewport.height, seedHover]);
 
   // 图像解码完成后再让后端显示窗口
   useEffect(() => {
@@ -486,9 +539,23 @@ export function ScreenshotOverlay() {
     const img = imgRef.current;
     if (!img) return;
     let disposed = false;
+    let sent = false;
+    let timer: number | null = null;
+    const send = () => {
+      if (sent || disposed) return;
+      sent = true;
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      ipc.screenshotUiReady(shot.shot_id).catch(() => undefined);
+    };
     const ready = () => {
       if (disposed) return;
-      ipc.screenshotUiReady(shot.shot_id).catch(() => undefined);
+      // 等一帧再显示：确保新图 + 悬停高亮已经合成。隐藏窗口的 rAF 可能被
+      // 节流，用 32ms 超时兜底，避免后端一直等到超时才显示。
+      timer = window.setTimeout(send, 32);
+      window.requestAnimationFrame(send);
     };
     if (typeof img.decode === 'function') {
       img.decode().then(ready).catch(ready);
@@ -497,6 +564,7 @@ export function ScreenshotOverlay() {
     }
     return () => {
       disposed = true;
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [src, shot]);
 
@@ -788,6 +856,7 @@ export function ScreenshotOverlay() {
 
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     const point = { x: event.clientX, y: event.clientY };
+    pointerMovedRef.current = true;
     const drag = dragRef.current;
 
     if (!drag) {
@@ -920,6 +989,7 @@ export function ScreenshotOverlay() {
 
   return (
     <div
+      ref={rootRef}
       className="relative h-screen w-screen select-none overflow-hidden bg-black"
       style={{ cursor: selection ? (tool === 'select' ? 'default' : 'crosshair') : 'crosshair' }}
       onPointerDown={onPointerDown}

@@ -108,7 +108,9 @@ describe('IPC 契约', () => {
         convert_md5_enabled: true,
         convert_json_enabled: true,
         convert_timezones: ['+8', '0'],
+        calc_enabled: true,
         translate_enabled: true,
+        translate_web_enabled: true,
         search_enabled: true,
         launcher_app_limit: 5,
         search_engines: [

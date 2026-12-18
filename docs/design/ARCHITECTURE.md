@@ -46,7 +46,7 @@
 
 浮层窗口属性：`decorations=false`、`transparent=true`、`alwaysOnTop=true`、`skipTaskbar=true`、`visible=false`、`resizable=false`。
 
-截图窗口独立于浮层状态机：全屏覆盖鼠标所在显示器（X11 覆盖整个 X screen），背景是冻结画面，不参与浮层的 mode 切换与失焦隐藏。详见 `docs/design/features/screenshot.md`。
+截图窗口独立于浮层状态机：全屏覆盖鼠标所在显示器（X11 覆盖整个 X screen），背景是冻结画面，不参与浮层的 mode 切换与失焦隐藏。主浮层打开时浮层不隐藏，而是留在冻结画面里、被截图窗口压住，截图结束后再把焦点交还浮层。详见 `docs/design/features/screenshot.md`。
 
 贴图窗口是截图选区的独立置顶窗口（`pin-<id>`），不参与浮层状态机；每张一个 WebView，始终置顶、不进任务栏。截图期间全部隐藏、结束后恢复，详见 `docs/design/features/pin.md`。
 

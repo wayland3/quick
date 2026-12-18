@@ -1,4 +1,5 @@
 pub mod appindex;
+pub mod calc;
 pub mod clipboard;
 pub mod commands;
 pub mod convert_session;

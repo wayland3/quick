@@ -41,7 +41,9 @@ const settings: Settings = {
   convert_md5_enabled: true,
   convert_json_enabled: true,
   convert_timezones: ['+8', '0'],
+  calc_enabled: true,
   translate_enabled: true,
+  translate_web_enabled: true,
   search_enabled: true,
   launcher_app_limit: 5,
   search_engines: [
@@ -87,6 +89,59 @@ describe('设置窗口常规页', () => {
     });
     expect(ipc.settingsUpdate).toHaveBeenCalledWith(
       expect.objectContaining({ selection_copy_fallback: false }),
+    );
+  });
+});
+
+describe('设置窗口启动器页', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(ipc.settingsGet).mockResolvedValue(settings);
+  });
+
+  it('计算器开关默认开启并可关闭', async () => {
+    vi.mocked(ipc.settingsUpdate).mockResolvedValue({
+      ...settings,
+      calc_enabled: false,
+    });
+    render(<SettingsPanel />);
+    await waitFor(() => expect(screen.getByText('常规')).toBeDefined());
+    fireEvent.click(screen.getByText('启动器'));
+    await waitFor(() => expect(screen.getByText('启动器设置')).toBeDefined());
+
+    const toggle = screen.getByRole('checkbox', {
+      name: /计算器/,
+    }) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    expect(ipc.settingsUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ calc_enabled: false }),
+    );
+  });
+
+  it('在线翻译开关默认开启并可关闭', async () => {
+    vi.mocked(ipc.settingsUpdate).mockResolvedValue({
+      ...settings,
+      translate_web_enabled: false,
+    });
+    render(<SettingsPanel />);
+    await waitFor(() => expect(screen.getByText('常规')).toBeDefined());
+    fireEvent.click(screen.getByText('启动器'));
+    await waitFor(() => expect(screen.getByText('启动器设置')).toBeDefined());
+
+    const toggle = screen.getByRole('checkbox', {
+      name: '在线翻译',
+    }) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    expect(ipc.settingsUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ translate_web_enabled: false }),
     );
   });
 });
@@ -171,6 +226,29 @@ describe('设置窗口命令页', () => {
         custom_commands: edited,
       });
     });
+  });
+
+  it('执行内容随文本自动增高，到上限后改为框内滚动', async () => {
+    await openCommandsTab();
+    fireEvent.click(screen.getByRole('button', { name: '新增命令' }));
+    const textarea = screen.getByLabelText('执行内容') as HTMLTextAreaElement;
+
+    // jsdom 没有布局：直接给 scrollHeight 打桩，验证高度按内容设置
+    Object.defineProperty(textarea, 'scrollHeight', {
+      configurable: true,
+      value: 120,
+    });
+    fireEvent.change(textarea, { target: { value: 'line1\nline2\nline3' } });
+    expect(textarea.style.height).toBe('120px');
+
+    Object.defineProperty(textarea, 'scrollHeight', {
+      configurable: true,
+      value: 999,
+    });
+    fireEvent.change(textarea, { target: { value: 'echo '.repeat(200) } });
+    expect(textarea.style.height).toBe('320px');
+    expect(textarea.className).toContain('overflow-y-auto');
+    expect(textarea.className).toContain('resize-none');
   });
 
   it('取消编辑后回到展示态且不保存', async () => {

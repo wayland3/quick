@@ -1,6 +1,7 @@
 // 浮层窗口管理（状态机）
 
 use crate::error::AppError;
+use crate::models::ScreenRect;
 use crate::platform::focus::{
     calculate_overlay_position, capture_foreground, get_cursor_monitor, release_stuck_modifiers,
     restore, ForegroundWindow, VerticalAlign,
@@ -32,7 +33,7 @@ pub enum HideReason {
     Blur,        // 失焦隐藏，不带恢复
     ModeSwitch,  // 模式切换，不带恢复
     Launch,      // 打开应用后隐藏，不恢复焦点（让新应用留在前台）
-    Screenshot,  // 进入截图：立即隐藏，不恢复焦点（由截图窗口接管）
+    Screenshot,  // 截图不参与（浮层在别的显示器 / 动画未结束）：立即隐藏，不恢复焦点
 }
 
 fn detail_hide_checks_blur_setting(reason: HideReason) -> bool {
@@ -349,6 +350,10 @@ impl OverlayManager {
         revision: u64,
         text: &str,
     ) -> Result<bool, AppError> {
+        // 截图期间浮层是冻结画面的一部分，迟到的预填会写进"被冻结的输入框"
+        if crate::services::screenshot::is_active(window.app_handle()) {
+            return Ok(false);
+        }
         {
             let state = self.lock_state()?;
             let current_mode = *self
@@ -533,6 +538,34 @@ impl OverlayManager {
         Ok(())
     }
 
+    /// 截图把焦点让给全屏截图窗口后，把焦点还给浮层
+    ///
+    /// 浮层在截图期间从未隐藏，面板状态（查询词、转换链）原样保留；
+    /// 这里不重发 `overlay://shown`，避免前端重新挂载。bump revision 让在途的
+    /// 失焦检查（截图窗口出现时触发、80ms 后才执行）失效。
+    ///
+    /// 返回 `false` 表示浮层已不在显示状态（例如截图期间被别的路径关掉），
+    /// 调用方需要退回 `prev` 恢复焦点。
+    pub fn refocus_after_screenshot(&self, window: &WebviewWindow) -> Result<bool, AppError> {
+        let state = self.get_state();
+        if !matches!(state, OverlayState::Shown | OverlayState::Showing) {
+            log::info!("screenshot: overlay no longer shown, skip refocus");
+            return Ok(false);
+        }
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        if let Err(error) = window.set_ignore_cursor_events(false) {
+            log::warn!(
+                "refocus after screenshot: set_ignore_cursor_events(false) failed: {}",
+                error
+            );
+        }
+        window.show()?;
+        if let Err(error) = window.set_focus() {
+            log::warn!("refocus after screenshot failed: {}", error);
+        }
+        Ok(true)
+    }
+
     /// 当前记录的前台窗口（粘贴前做提权预检）
     pub fn prev_window(&self) -> Option<ForegroundWindow> {
         self.prev_window.lock().ok().and_then(|p| p.clone())
@@ -690,6 +723,48 @@ fn window_geometry_for_panel(x: i32, y: i32, width: u32, height: u32) -> Overlay
         width: width + OVERLAY_SHADOW_PADDING * 2,
         height: height + OVERLAY_SHADOW_PADDING * 2,
     }
+}
+
+/// 清掉四周留白后的矩形（纯函数）
+///
+/// `padding` 是逻辑像素，按 `scale` 换算后四舍五入；剩余尺寸不足时返回 `None`。
+fn inset_rect(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    padding: u32,
+    scale: f64,
+) -> Option<ScreenRect> {
+    let pad = (padding as f64 * scale).round() as i32;
+    let width = width as i64 - i64::from(pad) * 2;
+    let height = height as i64 - i64::from(pad) * 2;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(ScreenRect {
+        x: x + pad,
+        y: y + pad,
+        width: width as u32,
+        height: height as u32,
+    })
+}
+
+/// 浮层面板本体的屏幕物理像素矩形（不含四周透明阴影留白）
+///
+/// 截图把浮层留在冻结画面里时，用它作为悬停/单击候选，避免高亮落到背后的窗口。
+pub fn panel_screen_rect(window: &WebviewWindow) -> Option<ScreenRect> {
+    let position = window.outer_position().ok()?;
+    let size = window.inner_size().ok()?;
+    let scale = window.scale_factor().ok()?;
+    inset_rect(
+        position.x,
+        position.y,
+        size.width,
+        size.height,
+        OVERLAY_SHADOW_PADDING,
+        scale,
+    )
 }
 
 /// 计算浮层 resize 后的高度与宽度（纯函数）
@@ -872,6 +947,59 @@ mod tests {
         assert_eq!(geometry.y, 200 - pad);
         assert_eq!(geometry.width, 640 + OVERLAY_SHADOW_PADDING * 2);
         assert_eq!(geometry.height, 480 + OVERLAY_SHADOW_PADDING * 2);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 面板矩形按缩放去掉阴影留白() {
+        // 100%：696×536 的窗口 → 640×480 的面板
+        assert_eq!(
+            inset_rect(100, 200, 696, 536, OVERLAY_SHADOW_PADDING, 1.0),
+            Some(ScreenRect {
+                x: 128,
+                y: 228,
+                width: 640,
+                height: 480,
+            })
+        );
+        // 125%：留白 28 → 35
+        assert_eq!(
+            inset_rect(0, 0, 870, 670, OVERLAY_SHADOW_PADDING, 1.25),
+            Some(ScreenRect {
+                x: 35,
+                y: 35,
+                width: 800,
+                height: 600,
+            })
+        );
+        // 150%：留白 28 → 42，奇数物理坐标不取整（保持与采集同一比例）
+        assert_eq!(
+            inset_rect(1001, -3, 1044, 804, OVERLAY_SHADOW_PADDING, 1.5),
+            Some(ScreenRect {
+                x: 1043,
+                y: 39,
+                width: 960,
+                height: 720,
+            })
+        );
+        // 200%
+        assert_eq!(
+            inset_rect(0, 0, 1392, 1072, OVERLAY_SHADOW_PADDING, 2.0),
+            Some(ScreenRect {
+                x: 56,
+                y: 56,
+                width: 1280,
+                height: 960,
+            })
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 面板矩形过小返回空() {
+        // 去掉留白后没有可见区域：不能作为悬停候选
+        assert_eq!(inset_rect(0, 0, 56, 56, OVERLAY_SHADOW_PADDING, 1.0), None);
+        assert_eq!(inset_rect(0, 0, 10, 10, OVERLAY_SHADOW_PADDING, 1.0), None);
     }
 
     #[test]

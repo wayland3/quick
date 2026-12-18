@@ -21,8 +21,12 @@ function groupLabel(kind: LauncherItem['kind']): string {
       return '文件';
     case 'translate':
       return '翻译';
+    case 'translate-web':
+      return '翻译';
     case 'search':
       return '搜索';
+    case 'calc':
+      return '计算';
     default:
       return '应用';
   }
@@ -93,6 +97,47 @@ function TranslateIcon() {
   );
 }
 
+/**
+ * 浏览器翻译图标：蓝底「文A」，与 Google 搜索的 G 同属品牌图标
+ *
+ * 24px 下不画四色 Logo（会糊成噪点）；底色用更深的 #1A73E8 提高白字对比度。
+ */
+function GoogleTranslateIcon() {
+  return (
+    <svg
+      className="qw-row-brand"
+      width="24"
+      height="24"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+    >
+      <rect width="24" height="24" rx="5" fill="#1A73E8" />
+      <text
+        x="6.9"
+        y="16.4"
+        textAnchor="middle"
+        fill="#fff"
+        fontSize="10"
+        fontWeight="600"
+        fontFamily="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif"
+      >
+        文
+      </text>
+      <text
+        x="17.2"
+        y="16.8"
+        textAnchor="middle"
+        fill="#fff"
+        fontSize="12.5"
+        fontWeight="700"
+        fontFamily="Arial, Helvetica, sans-serif"
+      >
+        A
+      </text>
+    </svg>
+  );
+}
+
 /** 行首图标：缓存 PNG 加载失败（文件被清/迁移残留）时回退占位符号 */
 function LauncherIcon({ item }: { item: LauncherItem }) {
   const [failed, setFailed] = useState(false);
@@ -110,6 +155,16 @@ function LauncherIcon({ item }: { item: LauncherItem }) {
   // 根据 kind 和 title 返回对应图标
   if (item.kind === 'translate') {
     return <TranslateIcon />;
+  }
+  if (item.kind === 'translate-web') {
+    return <GoogleTranslateIcon />;
+  }
+  if (item.kind === 'calc') {
+    return (
+      <span className="qw-row-icon-badge" aria-hidden="true">
+        =
+      </span>
+    );
   }
   if (item.kind === 'search') {
     // 根据搜索引擎名称显示品牌 logo
@@ -156,6 +211,8 @@ export function LauncherPanel({ prefill, onPrefillConsumed }: LauncherPanelProps
   const initialLoadRef = useRef(true);
   const skipDebounceRef = useRef(false);
   const userEditedRef = useRef(false);
+  /** 记录哪次查询来自划词预填（按查询词匹配，避免初始空查询误消费标记） */
+  const prefillQueryRef = useRef<string | null>(null);
 
   // 打开面板即聚焦输入框
   useEffect(() => {
@@ -167,6 +224,7 @@ export function LauncherPanel({ prefill, onPrefillConsumed }: LauncherPanelProps
     if (prefill) {
       if (!userEditedRef.current) {
         skipDebounceRef.current = true;
+        prefillQueryRef.current = prefill;
         setQuery(prefill);
       }
       onPrefillConsumed?.();
@@ -185,8 +243,10 @@ export function LauncherPanel({ prefill, onPrefillConsumed }: LauncherPanelProps
     const generation = ++genRef.current;
     const run = () => {
       setLoading(true);
+      const fromPrefill = prefillQueryRef.current === query;
+      if (fromPrefill) prefillQueryRef.current = null;
       ipc
-        .launcherQuery(query, 12)
+        .launcherQuery(query, 12, fromPrefill)
         .then((result) => {
           if (generation !== genRef.current) return;
           setItems(result.items);
@@ -258,6 +318,15 @@ export function LauncherPanel({ prefill, onPrefillConsumed }: LauncherPanelProps
     }
   };
 
+  // 混排（翻译 / 搜索 / 计算）时不显示分组标签
+  const hasMixedTypes = items.some(
+    (item) =>
+      item.kind === 'translate' ||
+      item.kind === 'translate-web' ||
+      item.kind === 'search' ||
+      item.kind === 'calc',
+  );
+
   return (
     <section className="qw-panel" onKeyDown={handleKeyDown} aria-label="启动器">
       <header className="qw-search">
@@ -265,9 +334,10 @@ export function LauncherPanel({ prefill, onPrefillConsumed }: LauncherPanelProps
           ref={inputRef}
           className="qw-search-input"
           value={query}
-          placeholder="搜索应用…"
+          placeholder="搜索应用，或输入算式…"
           onChange={(event) => {
             userEditedRef.current = true;
+            prefillQueryRef.current = null;
             setQuery(event.target.value);
           }}
           aria-label="搜索应用"
@@ -286,10 +356,6 @@ export function LauncherPanel({ prefill, onPrefillConsumed }: LauncherPanelProps
           </div>
         ) : (
           items.map((item, index) => {
-            // 检查是否有混合类型（translate 或 search）
-            const hasMixedTypes = items.some(
-              (i) => i.kind === 'translate' || i.kind === 'search'
-            );
             // 混合结果时不显示分组标签
             const showGroup =
               !hasMixedTypes && (index === 0 || items[index - 1]?.kind !== item.kind);

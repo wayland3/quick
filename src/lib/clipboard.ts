@@ -82,7 +82,11 @@ export interface Settings {
   convert_md5_enabled: boolean;
   convert_json_enabled: boolean;
   convert_timezones: string[];
+  /** 启动器计算器开关 */
+  calc_enabled: boolean;
   translate_enabled: boolean;
+  /** 浏览器翻译（整句，Google 翻译）开关 */
+  translate_web_enabled: boolean;
   search_enabled: boolean;
   launcher_app_limit: number;
   search_engines: SearchEngine[];

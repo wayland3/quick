@@ -11,7 +11,7 @@
 - 探测：另起独立 `GlobalHotKeyManager` 注册后立刻注销。与运行时绑定共用 manager 会被自身占用挡住，探测结果永远「不可用」。
 - 暂停：`suspend` 只注销不改配置，`resume` 用存储值重新注册。
 - 热键回调只派发后台任务，后台完成窗口操作后释放派发槽。迟到剪贴板清理使用单独的槽位。
-- 选区预填：Linux 先显示浮层，再在后台线程读 X11 PRIMARY（`SelectionPermit` 防并发，过期结果按 revision 丢弃）；Windows UIA / Ctrl+C 回退依赖前台焦点，必须在显示前读取，但共用 80ms 预算（`PrefillBudget`），预算耗尽立即显示并放弃预填，回退线程靠 `abandoned` 标记跳过尚未发送的按键。
+- 选区预填：Linux 先显示浮层，再在后台线程读 X11 PRIMARY（`SelectionPermit` 防并发，过期结果按 revision 丢弃）；Windows UIA / Ctrl+C 回退依赖前台焦点，必须在显示前读取，预算分两段：UIA 最多 30ms，失败后回退拿剩下的约 120ms（总预算 150ms，`PrefillBudget`），预算耗尽立即显示并放弃预填，回退线程靠 `abandoned` 标记跳过尚未发送的按键。80ms 全给 UIA 时回退只剩几十毫秒，慢机器会稳定超时。
 
 失败通知走 `services/notify.rs`：启动时浮层不可见，事件无人消费，必须额外弹系统通知；多条失败合并成一条，避免连弹。
 
@@ -48,7 +48,9 @@
 
 **panic 兜底**：`run()` 装了 panic hook，把 panic 信息写进日志文件（`%LOCALAPPDATA%\quick\logs\quick.log`）。托盘程序看不到 stderr，panic 不落到日志就等于没记录。
 
-截图窗口是独立的 `screenshot` label，由 `services/screenshot.rs` 管理，不复用 `OverlayManager`；它不参与浮层的失焦隐藏与 mode 切换。进入截图前若浮层可见，先隐藏并等待一帧，避免把浮层截进画面。详见 `docs/design/features/screenshot.md`。
+日志由 `tauri-plugin-log` 写同一目录：单文件 5MB、保留 3 份归档（不含当前文件，磁盘上限约 20MB），时间戳用本地时区。`targets` 显式覆盖插件默认值——默认 targets 已含 `LogDir`，再追加一个同目录 `Folder` 会让每行写两遍，两个 rotator 还会互相删文件。默认的 40KB + `KeepOne` 会在几小时内删掉历史，不利于排查。
+
+截图窗口是独立的 `screenshot` label，由 `services/screenshot.rs` 管理，不复用 `OverlayManager`；它不参与浮层的失焦隐藏与 mode 切换。主浮层打开时按截图热键，浮层**不隐藏**：它留在冻结画面里，由截图窗口（全屏置顶）压住，结束后把焦点还给浮层。详见 `docs/design/features/screenshot.md`。
 
 ## 键盘
 

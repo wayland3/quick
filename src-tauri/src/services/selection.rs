@@ -23,7 +23,17 @@ pub const MAX_SELECTION_CHARS: usize = 100_000;
 ///
 /// 预算用尽仍未读到就放弃预填并立即显示浮层；不能为了划词预填让热键响应
 /// 超过 200ms 的发布验收线。
-pub(crate) const HOTKEY_PREFILL_BUDGET: Duration = Duration::from_millis(80);
+///
+/// 分两段：UIA 最多 `UIA_READ_SLICE`，失败后 Ctrl+C 回退拿剩下的约 120ms。
+/// 80ms 全给 UIA 时回退只剩几十毫秒，「快照 → 复制 → 等目标应用写剪贴板」
+/// 在慢机器上会稳定超时（日志 `fallback join timeout, detached`）。
+pub(crate) const HOTKEY_PREFILL_BUDGET: Duration = Duration::from_millis(150);
+
+/// UIA 读取的时间切片
+///
+/// UIA 命中通常只需几毫秒；超过这个时间就放弃 UIA，把剩余预算留给回退。
+#[cfg(target_os = "windows")]
+pub(crate) const UIA_READ_SLICE: Duration = Duration::from_millis(30);
 
 /// 浮层已显示后异步读取选区的超时（Linux）
 pub(crate) const ASYNC_PREFILL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -111,6 +121,12 @@ impl SelectionSource {
     }
 }
 
+/// UIA 阶段的时间切片：不超过剩余预算，也不超过 `UIA_READ_SLICE`
+#[cfg(target_os = "windows")]
+fn uia_slice(remaining: Duration) -> Duration {
+    remaining.min(UIA_READ_SLICE)
+}
+
 /// 读取触发热键时的选区并做统一清洗；所有读取阶段共享同一时间预算。
 ///
 /// 预算耗尽时立即返回 None，调用方可直接显示浮层，迟到的后台线程由平台层
@@ -132,12 +148,20 @@ pub(crate) fn capture_selected_text(
             return None;
         }
         let uia_timeout = match budget.remaining(Instant::now()) {
-            Some(remaining) => remaining,
+            Some(remaining) => uia_slice(remaining),
             None => {
                 log::info!("[selection] prefill budget exhausted before UIA read");
                 return None;
             }
         };
+        log::info!(
+            "[selection] uia slice {}ms (remaining {}ms)",
+            uia_timeout.as_millis(),
+            budget
+                .remaining(Instant::now())
+                .map(|remaining| remaining.as_millis())
+                .unwrap_or(0)
+        );
         let text = selection::read_selected_text(uia_timeout);
         if budget.remaining(Instant::now()).is_none() {
             log::info!("[selection] prefill budget exhausted during UIA read");
@@ -671,6 +695,21 @@ mod tests {
             "到达截止时间即耗尽"
         );
         assert!(budget.remaining(now + Duration::from_millis(120)).is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    #[allow(non_snake_case)]
+    fn uia读取被切片到30ms() {
+        assert_eq!(
+            uia_slice(Duration::from_millis(150)),
+            Duration::from_millis(30)
+        );
+        assert_eq!(
+            uia_slice(Duration::from_millis(20)),
+            Duration::from_millis(20)
+        );
+        assert_eq!(uia_slice(Duration::ZERO), Duration::ZERO);
     }
 
     #[test]
