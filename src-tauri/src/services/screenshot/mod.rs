@@ -757,6 +757,16 @@ fn ensure_shot_focus(window: &tauri::WebviewWindow) {
     }
 }
 
+/// 应用启动时预创建截图窗口
+///
+/// 截图窗口首次创建要等 WebView 加载与首帧合成；第一次截图会有一次可见的
+/// 闪烁/延迟，后续复用窗口就正常。启动时先建好隐藏窗口，把这段初始化提前。
+pub fn warm_up(app: &tauri::AppHandle) -> Result<(), AppError> {
+    let (_window, created) = ensure_window(app)?;
+    log::info!("screenshot: warm-up window ready (created={})", created);
+    Ok(())
+}
+
 /// 创建或复用截图窗口；返回值第二项表示是否是本次新建
 fn ensure_window(app: &tauri::AppHandle) -> Result<(tauri::WebviewWindow, bool), AppError> {
     if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
@@ -772,6 +782,9 @@ fn ensure_window(app: &tauri::AppHandle) -> Result<(tauri::WebviewWindow, bool),
         .skip_taskbar(true)
         .shadow(false)
         .visible(false)
+        // 页面 body 是透明的（浮层需要），窗口底色固定黑色，
+        // 避免首次显示时 WebView 首帧出现白底闪烁
+        .background_color(tauri::utils::config::Color(0, 0, 0, 255))
         .build()
         .map_err(|error| {
             log::error!("screenshot: create window failed: {}", error);

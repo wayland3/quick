@@ -216,6 +216,10 @@ pub fn run() {
             if let Err(error) = services::jsondetail::ensure_detail_window(app.handle()) {
                 log::warn!("json detail window unavailable: {}", error);
             }
+            // 预创建截图窗口：首次截图不必再等 WebView 初始化与首帧合成
+            if let Err(error) = services::screenshot::warm_up(app.handle()) {
+                log::warn!("screenshot warm-up failed: {}", error);
+            }
 
             // 数据库路径必须最先就绪：启动注册热键/自启对账都要读 settings
             let db_path = match services::storage::DbPath::resolve() {

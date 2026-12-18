@@ -403,6 +403,7 @@
 - 光标按整图比例存（`cursorRef`），新增 `seedHover`；视口变化且未选区、鼠标未动过时重新播种。
 - 视口监听改为 `ResizeObserver` + window `resize`；视口 ≤0 时跳过播种。
 - `ui_ready` 在 decode 后等一帧（rAF + 32ms 兜底）再发。
+- 启动时 `warm_up` 预创建截图窗口，窗口底色固定 `#000`（`background_color`），消除首次截图的 WebView 初始化/首帧白底闪烁。
 - 纯函数 `seedHoverRect` + 单测；设计文档同步。
 
 **验收**

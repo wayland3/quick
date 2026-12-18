@@ -20,13 +20,13 @@ src/lib/screenshot.ts               选区/坐标/文件名的纯函数
 
 ## 2. 窗口
 
-- 首次截图时创建，之后保留隐藏；避免每次重建 WebView 的延迟。
+- 应用启动时由 `screenshot::warm_up` 预创建隐藏窗口，之后复用；首次截图不必再等 WebView 初始化与首帧合成（否则第一次截图会闪一下）。`ensure_window` 幂等，首次截图仍会复用/补齐。
 - 定位与铺满统一用 `window.set_fullscreen_on_monitor(PhysicalPosition::new(monitor.x, monitor.y))`。
   - 不用「`set_position` + `set_fullscreen(true)`」：窗口已全屏时 `set_position` 不保证换屏，换到分辨率不同的显示器会出现覆盖溢出或露出任务栏，选区与冻结画面错位。
   - 每次截图都重新调用，窗口保持全屏状态；关闭只 `hide()`，不回退全屏。
 - 采集与覆盖都用显示器的**完整矩形**（`rcMonitor`，含任务栏 / X11 面板）。
-- 属性：`decorations(false)`、`always_on_top(true)`、`skip_taskbar(true)`、`shadow(false)`、`visible(false)`、`resizable(false)`。
-- 窗口与页面根背景固定 `#000`：`ui_ready` 超时兜底显示时不会白屏。
+- 属性：`decorations(false)`、`always_on_top(true)`、`skip_taskbar(true)`、`shadow(false)`、`visible(false)`、`resizable(false)`、`background_color(#000)`。
+- 窗口与页面根背景固定 `#000`：`ui_ready` 超时兜底显示时不会白屏。窗口底色显式设黑，因为页面 `body` 是透明的（浮层需要），WebView 首帧不能保证已画出根节点的黑底。
 - 不需要透明窗口：背景直接铺冻结画面。
 - 不进 `OverlayManager`；新增 `ScreenshotManager`，内部 `Mutex` 串行化状态。
 - 不接入现有失焦隐藏逻辑（`on_window_event` 只匹配 `overlay` / `json-detail`）。
