@@ -25,6 +25,86 @@ pub fn cli_path(bin_dir: &Path) -> PathBuf {
     bin_dir.join(cli_file_name())
 }
 
+/// 入口名可能命中的文件名（Windows 按 PATHEXT 探测）
+fn executable_candidates(token: &str) -> Vec<String> {
+    if !cfg!(windows) {
+        return vec![token.to_string()];
+    }
+
+    let mut extensions = vec![String::new()];
+    let path_ext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+    for extension in path_ext.split(';') {
+        let extension = extension.trim().to_ascii_lowercase();
+        if extension.is_empty() || extensions.contains(&extension) {
+            continue;
+        }
+        extensions.push(extension);
+    }
+    extensions
+        .into_iter()
+        .map(|extension| format!("{token}{extension}"))
+        .collect()
+}
+
+fn normalize_dir(value: &Path) -> String {
+    value
+        .to_string_lossy()
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches(['\\', '/'])
+        .to_string()
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let (a, b) = (normalize_dir(a), normalize_dir(b));
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// 在给定 PATH 目录中查找与入口同名的可执行文件，跳过 Quick 自己的 bin 目录。
+///
+/// 导入命令时用来提示「这个入口会覆盖系统里的同名命令」，不参与执行。
+pub fn find_executable_in_dirs<I>(token: &str, dirs: I, skip_dir: &Path) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    let candidates = executable_candidates(token);
+    for dir in dirs {
+        if same_dir(&dir, skip_dir) {
+            continue;
+        }
+        for name in &candidates {
+            let path = dir.join(name);
+            if is_executable(&path) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// 在当前进程 PATH 中查找与入口同名的可执行文件
+pub fn find_executable_in_path(token: &str, skip_dir: &Path) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    find_executable_in_dirs(token, std::env::split_paths(&path), skip_dir)
+}
+
 /// 读历史入口清单
 fn read_manifest(bin_dir: &Path) -> Vec<String> {
     std::fs::read_to_string(bin_dir.join("entries.txt"))
@@ -547,5 +627,44 @@ mod tests {
         assert_eq!(manifest, "g");
 
         let _ = std::fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 在PATH目录里查找同名可执行文件并跳过自己的bin() {
+        let path_dir = temp_dir("path-lookup");
+        let own_bin = temp_dir("own-bin");
+        std::fs::create_dir_all(&path_dir).expect("create path dir");
+        std::fs::create_dir_all(&own_bin).expect("create own bin");
+
+        let file_name = if cfg!(windows) { "tool.exe" } else { "tool" };
+        let candidate = path_dir.join(file_name);
+        std::fs::write(&candidate, b"x").expect("write candidate");
+        std::fs::write(own_bin.join(file_name), b"x").expect("write own entry");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+
+        // 只命中 Quick 自己的 bin 目录时不算冲突
+        assert_eq!(
+            find_executable_in_dirs("tool", [own_bin.clone()], &own_bin),
+            None
+        );
+        // 命中真实 PATH 目录时返回该路径
+        assert_eq!(
+            find_executable_in_dirs("tool", [path_dir.clone()], &own_bin),
+            Some(candidate)
+        );
+        // 找不到时返回 None
+        assert_eq!(
+            find_executable_in_dirs("no-such-tool", [path_dir.clone()], &own_bin),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&path_dir);
+        let _ = std::fs::remove_dir_all(&own_bin);
     }
 }

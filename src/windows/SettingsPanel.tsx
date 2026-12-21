@@ -1,16 +1,20 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { ipc } from '../lib/ipc';
-import type { HotkeyProbeResult } from '../lib/ipc';
+import type { CommandsImportDocument, HotkeyProbeResult } from '../lib/ipc';
 import type { CustomCommand, Settings } from '../lib/clipboard';
 import {
   MAX_COMMAND_NAME_LENGTH,
   MAX_COMMAND_TEMPLATE_BYTES,
   MAX_CUSTOM_COMMANDS,
+  mergeImportedCommands,
   normalizeCommandName,
   upsertCustomCommand,
   validateCustomCommand,
+  validateCustomCommandList,
 } from '../lib/commands';
+import type { ImportMergeResult, ImportRowStatus, ImportStrategy } from '../lib/commands';
 import { HotkeyRecorder } from '../components/HotkeyRecorder';
 
 type SettingsTab =
@@ -447,6 +451,16 @@ type CommandEditState =
   | { kind: 'new' }
   | null;
 
+/** 导入预览弹窗的状态；null 表示未打开 */
+interface ImportDialogState {
+  document: CommandsImportDocument;
+  strategy: ImportStrategy;
+  /** 用户已确认「入口会覆盖系统命令」 */
+  acknowledged: boolean;
+  /** 合并后列表级校验失败或 settings_update 失败 */
+  error: string | null;
+}
+
 const COMMAND_INPUT_CLASS =
   'w-full rounded-sm border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none';
 
@@ -477,13 +491,17 @@ function CommandsTab({
   const [listError, setListError] = useState<string | null>(null);
   /** 有请求在途时锁住列表操作，避免异步更新期间下标错位 */
   const [pending, setPending] = useState(false);
+  /** 导入预览弹窗；null 表示未打开 */
+  const [importState, setImportState] = useState<ImportDialogState | null>(null);
+  /** 导入导出 IO 在途（选文件、读写文件、应用导入） */
+  const [ioPending, setIoPending] = useState(false);
 
   const editingIndex = editing?.kind === 'existing' ? editing.index : null;
   const atLimit = commands.length >= MAX_CUSTOM_COMMANDS;
 
   /** 进入/切换编辑：同一时刻只允许一行，切换会丢弃未保存的草稿 */
   const beginEdit = (index: number) => {
-    if (pending) return;
+    if (pending || ioPending) return;
     const command = commands[index];
     if (!command) return;
     setEditing({ kind: 'existing', index });
@@ -493,7 +511,7 @@ function CommandsTab({
   };
 
   const beginCreate = () => {
-    if (pending || editing?.kind === 'new') return;
+    if (pending || ioPending || editing?.kind === 'new') return;
     if (atLimit) {
       setListError(`自定义命令最多 ${MAX_CUSTOM_COMMANDS} 条`);
       return;
@@ -517,7 +535,7 @@ function CommandsTab({
   };
 
   const save = async () => {
-    if (pending) return;
+    if (pending || ioPending) return;
     const next: CustomCommand = {
       name: normalizeCommandName(draft.name),
       // 模板保留用户原始换行与缩进，只有纯空白会被判空
@@ -548,7 +566,7 @@ function CommandsTab({
   };
 
   const remove = async (index: number) => {
-    if (pending) return;
+    if (pending || ioPending) return;
     if (editing !== null) cancelEdit();
     setListError(null);
     setPending(true);
@@ -558,6 +576,100 @@ function CommandsTab({
     );
     setPending(false);
     if (!result.ok) setListError(result.message);
+  };
+
+  /** 编辑中禁止导入导出，避免导入替换列表时丢失未保存草稿 */
+  const ioLocked = pending || ioPending || editing !== null;
+  const canExport = commands.length > 0;
+
+  const exportCommands = async () => {
+    if (ioLocked) return;
+    setListError(null);
+    setIoPending(true);
+    try {
+      const path = await saveDialog({
+        title: '导出终端命令',
+        defaultPath: defaultCommandsFileName(),
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      });
+      if (!path) return;
+      await ipc.commandsExport(path);
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIoPending(false);
+    }
+  };
+
+  const beginImport = async () => {
+    if (ioLocked) return;
+    setListError(null);
+    setIoPending(true);
+    try {
+      const selected = await openDialog({
+        title: '导入终端命令',
+        multiple: false,
+        directory: false,
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      });
+      if (typeof selected !== 'string') return;
+      const document = await ipc.commandsImportRead(selected);
+      setImportState({ document, strategy: 'keepLocal', acknowledged: false, error: null });
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIoPending(false);
+    }
+  };
+
+  const changeImportStrategy = (strategy: ImportStrategy) => {
+    setImportState((current) =>
+      current ? { ...current, strategy, acknowledged: false, error: null } : current,
+    );
+  };
+
+  const acknowledgeShadowing = (acknowledged: boolean) => {
+    setImportState((current) => (current ? { ...current, acknowledged } : current));
+  };
+
+  const closeImport = () => {
+    if (ioPending) return;
+    setImportState(null);
+  };
+
+  const applyImport = async () => {
+    if (!importState || ioPending) return;
+    // 整包拒绝与空文件的硬门槛：不依赖「确认按钮不渲染」这一层 UI
+    if (importState.document.issues.length > 0) return;
+    if (importState.document.commands.length === 0) return;
+    setIoPending(true);
+    try {
+      // 弹层停留期间设置可能已变化：用最新值重算，避免基于过期列表合并
+      const latest = await ipc.settingsGet();
+      const merged = mergeImportedCommands(
+        latest.custom_commands,
+        importState.document.commands,
+        importState.strategy,
+      );
+      const listIssue = validateCustomCommandList(merged.commands);
+      if (listIssue) {
+        setImportState((current) => (current ? { ...current, error: listIssue } : current));
+        return;
+      }
+      const result = await onUpdate('custom_commands', merged.commands);
+      if (!result.ok) {
+        setImportState((current) =>
+          current ? { ...current, error: result.message } : current,
+        );
+        return;
+      }
+      setImportState(null);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setImportState((current) => (current ? { ...current, error: message } : current));
+    } finally {
+      setIoPending(false);
+    }
   };
 
   return (
@@ -575,6 +687,40 @@ function CommandsTab({
         模板由 POSIX sh 执行，额外参数通过 <code>$1</code>、<code>$@</code> 传入；
         子命令按最长名称匹配。首次使用会提示重新打开终端，之后增删改命令无需重启。
       </p>
+
+      <div className="mb-9 flex items-start justify-between gap-4 rounded-sm border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
+        <div className="min-w-0">
+          <div className="text-sm font-medium text-[var(--text)]">导入 / 导出</div>
+          <div className="mt-1 text-xs leading-5 text-[var(--text-muted)]">
+            用 JSON 文件在设备之间迁移命令。文件是明文，可能包含 token 等信息；
+            命令会在终端执行任意 shell 代码，只导入你信任的文件。
+          </div>
+        </div>
+        <div className="flex flex-none items-center gap-2">
+          <button
+            onClick={() => void beginImport()}
+            disabled={ioLocked}
+            title={editing !== null ? '先保存或取消当前编辑' : undefined}
+            className="rounded-sm border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--text-muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-[var(--border)] disabled:hover:text-[var(--text-muted)]"
+          >
+            导入命令
+          </button>
+          <button
+            onClick={() => void exportCommands()}
+            disabled={ioLocked || !canExport}
+            title={
+              editing !== null
+                ? '先保存或取消当前编辑'
+                : !canExport
+                  ? '当前没有命令可导出'
+                  : undefined
+            }
+            className="rounded-sm border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--text-muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-[var(--border)] disabled:hover:text-[var(--text-muted)]"
+          >
+            导出命令
+          </button>
+        </div>
+      </div>
 
       <div className="space-y-9">
         <div>
@@ -625,7 +771,7 @@ function CommandsTab({
                   <div className="flex flex-none items-center gap-1">
                     <button
                       onClick={() => beginEdit(index)}
-                      disabled={pending}
+                      disabled={pending || ioPending}
                       aria-label={`编辑 ${command.name}`}
                       className="rounded px-1.5 py-0.5 text-xs text-[var(--text-muted)] hover:bg-[var(--surface-active)] disabled:cursor-not-allowed disabled:opacity-50"
                       title="编辑"
@@ -634,7 +780,7 @@ function CommandsTab({
                     </button>
                     <button
                       onClick={() => remove(index)}
-                      disabled={pending}
+                      disabled={pending || ioPending}
                       aria-label={`删除 ${command.name}`}
                       className="rounded px-1.5 py-0.5 text-xs text-[var(--text-muted)] hover:text-[var(--danger)] disabled:cursor-not-allowed disabled:opacity-50"
                       title="删除"
@@ -659,7 +805,7 @@ function CommandsTab({
             {listError && <div className="text-xs text-[var(--danger)]">{listError}</div>}
             <button
               onClick={beginCreate}
-              disabled={atLimit || pending}
+              disabled={atLimit || pending || ioPending}
               title={atLimit ? `最多 ${MAX_CUSTOM_COMMANDS} 条命令` : undefined}
               className="w-full rounded-sm border border-dashed border-[var(--border)] px-3 py-2 text-xs text-[var(--text-muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-[var(--border)] disabled:hover:text-[var(--text-muted)]"
             >
@@ -683,6 +829,269 @@ function CommandsTab({
               <code>{'git fetch origin "$1" && git merge --no-edit FETCH_HEAD'}</code>
             </div>
           </div>
+        </div>
+      </div>
+
+      {importState && (
+        <CommandImportDialog
+          state={importState}
+          localCommands={commands}
+          pending={ioPending}
+          onStrategyChange={changeImportStrategy}
+          onConfirm={() => void applyImport()}
+          onAcknowledgeShadowing={acknowledgeShadowing}
+          onClose={closeImport}
+        />
+      )}
+    </div>
+  );
+}
+
+/** 导出文件默认名：quick-commands-YYYYMMDD.json */
+function defaultCommandsFileName(): string {
+  const now = new Date();
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `quick-commands-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}.json`;
+}
+
+/** 导入策略选项与说明 */
+const IMPORT_STRATEGIES: { value: ImportStrategy; label: string; hint: string }[] = [
+  {
+    value: 'keepLocal',
+    label: '合并，冲突保留本地',
+    hint: '默认。只追加本地没有的命令，同名命令保持不动。',
+  },
+  {
+    value: 'overwrite',
+    label: '合并，冲突用导入内容覆盖',
+    hint: '同名命令以文件为准，其余追加。',
+  },
+  {
+    value: 'replaceAll',
+    label: '替换全部',
+    hint: '清空当前命令，完全使用文件内容。',
+  },
+];
+
+/** 预览行状态文案随策略变化 */
+function importStatusLabel(status: ImportRowStatus, strategy: ImportStrategy): string {
+  if (status === 'new') return '新增';
+  if (status === 'identical') return '无变化';
+  if (strategy === 'overwrite') return '覆盖';
+  if (strategy === 'replaceAll') return '替换';
+  return '保留本地';
+}
+
+function importStatusClass(status: ImportRowStatus, strategy: ImportStrategy): string {
+  if (status === 'new') return 'text-[var(--accent)]';
+  if (status === 'identical') return 'text-[var(--text-muted)]';
+  if (strategy === 'overwrite' || strategy === 'replaceAll') return 'text-[var(--danger)]';
+  return 'text-[var(--text)]';
+}
+
+/**
+ * 导入预览弹层。
+ *
+ * 有 `issues` 时整份不可导入，只展示问题清单；否则展示策略、逐条状态与
+ * 合并后总数。入口会覆盖系统命令时必须勾选确认，避免导入他人文件时静默劫持。
+ */
+function CommandImportDialog({
+  state,
+  localCommands,
+  pending,
+  onStrategyChange,
+  onConfirm,
+  onAcknowledgeShadowing,
+  onClose,
+}: {
+  state: ImportDialogState;
+  localCommands: CustomCommand[];
+  pending: boolean;
+  onStrategyChange: (strategy: ImportStrategy) => void;
+  onConfirm: () => void;
+  onAcknowledgeShadowing: (acknowledged: boolean) => void;
+  onClose: () => void;
+}) {
+  const merged: ImportMergeResult = mergeImportedCommands(
+    localCommands,
+    state.document.commands,
+    state.strategy,
+  );
+  const issues = state.document.issues;
+  const hasIssues = issues.length > 0;
+  const empty = state.document.commands.length === 0;
+  const shadowed = state.document.shadowed ?? [];
+  const listIssue = hasIssues ? null : validateCustomCommandList(merged.commands);
+  const shadowingBlocked = shadowed.length > 0 && !state.acknowledged;
+  const canConfirm = !hasIssues && !empty && !listIssue && !shadowingBlocked && !pending;
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      event.preventDefault();
+      if (!pending) onClose();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [pending, onClose]);
+
+  const summary = empty
+    ? '文件里没有命令，无需导入。'
+    : state.strategy === 'replaceAll'
+      ? `将用文件中的 ${merged.total} 条命令替换当前的全部 ${localCommands.length} 条。`
+      : `新增 ${merged.added} 条，${
+          state.strategy === 'overwrite'
+            ? `覆盖 ${merged.replaced} 条`
+            : `保留本地 ${merged.kept} 条`
+        }，无变化 ${merged.identical} 条，合并后共 ${merged.total} 条。`;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-6"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !pending) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="command-import-title"
+        className="flex max-h-[80vh] w-full max-w-[560px] flex-col rounded-sm border border-[var(--border)] bg-[var(--bg)] shadow-2xl"
+      >
+        <div className="border-b border-[var(--border)] px-5 py-4">
+          <h3
+            id="command-import-title"
+            className="text-base text-[var(--text)]"
+            style={{ fontFamily: "'LXGW WenKai', 'Noto Serif SC', serif", letterSpacing: '0.05em' }}
+          >
+            导入终端命令
+          </h3>
+          <p className="mt-1 text-xs leading-5 text-[var(--text-muted)]">
+            命令会在终端执行任意 shell 代码，只导入你信任的文件。文件为明文 JSON。
+          </p>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          {hasIssues ? (
+            <div>
+              <div className="text-sm text-[var(--danger)]">
+                文件中有 {issues.length} 处问题，整份文件不会被导入。修好后重新选择文件。
+              </div>
+              <ul className="mt-2 space-y-1 text-xs text-[var(--danger)]">
+                {issues.map((issue, index) => (
+                  <li key={`${index}-${issue}`} className="break-all">
+                    {issue}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="text-sm text-[var(--text)]">{summary}</div>
+
+              <div className="space-y-2">
+                {IMPORT_STRATEGIES.map(({ value, label, hint }) => (
+                  <label
+                    key={value}
+                    className="flex cursor-pointer items-start gap-2 rounded-sm border border-[var(--border)] px-3 py-2 hover:bg-[var(--surface-active)]"
+                  >
+                    <input
+                      type="radio"
+                      name="command-import-strategy"
+                      aria-label={label}
+                      checked={state.strategy === value}
+                      disabled={pending}
+                      onChange={() => onStrategyChange(value)}
+                      className="mt-0.5"
+                    />
+                    <span className="min-w-0">
+                      <span className="block text-sm text-[var(--text)]">{label}</span>
+                      <span className="block text-xs text-[var(--text-muted)]">{hint}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+
+              {shadowed.length > 0 && (
+                <div className="rounded-sm border border-[var(--danger)] px-3 py-2">
+                  <div className="text-xs font-medium text-[var(--danger)]">
+                    以下入口会覆盖系统中的同名命令（Quick 的 bin 目录在 PATH 最前）：
+                  </div>
+                  <ul className="mt-1 space-y-0.5 text-[11px] text-[var(--text-muted)]">
+                    {shadowed.map((entry) => (
+                      <li key={entry.token} className="break-all">
+                        <code>{entry.token}</code> → {entry.path}
+                      </li>
+                    ))}
+                  </ul>
+                  <label className="mt-2 flex items-start gap-2 text-xs text-[var(--text)]">
+                    <input
+                      type="checkbox"
+                      checked={state.acknowledged}
+                      disabled={pending}
+                      onChange={(event) => onAcknowledgeShadowing(event.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <span>我知道这些入口会优先于系统命令</span>
+                  </label>
+                </div>
+              )}
+
+              {!empty && (
+                <div className="space-y-1.5">
+                  {merged.rows.map((row, index) => (
+                    <div
+                      key={`${index}-${row.command.name}`}
+                      className="rounded-sm border border-[var(--border)] bg-[var(--surface)] px-3 py-2"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <span
+                          className="break-all text-sm text-[var(--text)]"
+                          style={COMMAND_MONO_STYLE}
+                        >
+                          {row.command.name}
+                        </span>
+                        <span
+                          className={`flex-none text-[11px] ${importStatusClass(
+                            row.status,
+                            state.strategy,
+                          )}`}
+                        >
+                          {importStatusLabel(row.status, state.strategy)}
+                        </span>
+                      </div>
+                      <div className="mt-1 whitespace-pre-wrap break-all text-xs text-[var(--text-muted)]">
+                        {row.command.template}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {listIssue && <div className="text-xs text-[var(--danger)]">{listIssue}</div>}
+            </div>
+          )}
+
+          {state.error && <div className="mt-3 text-xs text-[var(--danger)]">{state.error}</div>}
+        </div>
+
+        <div className="flex items-center justify-end gap-2 border-t border-[var(--border)] px-5 py-3">
+          <button
+            onClick={onClose}
+            disabled={pending}
+            className="rounded px-2 py-1 text-xs text-[var(--text-muted)] hover:text-[var(--text)] disabled:opacity-50"
+          >
+            {hasIssues ? '关闭' : '取消'}
+          </button>
+          {!hasIssues && (
+            <button
+              onClick={onConfirm}
+              disabled={!canConfirm}
+              className="rounded-sm bg-[var(--accent)] px-3 py-1 text-xs text-white disabled:opacity-50"
+            >
+              {pending ? '导入中…' : '确认导入'}
+            </button>
+          )}
         </div>
       </div>
     </div>

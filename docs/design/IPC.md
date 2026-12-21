@@ -52,6 +52,15 @@
 
 `Alt+Q` 的重开走 `OverlayManager::restart_from_hotkey`：不关闭窗口，重新发送 `overlay://shown` + `convert://prefill`，由前端重新挂载面板。详见 `docs/design/features/convert.md`。
 
+### 终端命令导入导出
+
+| 命令 | 入参 | 返回 | 说明 |
+|---|---|---|---|
+| `commands_export` | `path` | - | 直接读数据库设置并写导出文件；读取/写入失败返回 `commands.export_failed` |
+| `commands_import_read` | `path` | `{ commands, issues, shadowed }` | 读文件、解析、校验并探测入口冲突；不落库 |
+
+`shadowed` 是入口名会覆盖的系统可执行文件（`{ token, path }`），前端要求用户勾选确认。导入落库仍走 `settings_update`，不新增写入路径；错误码 `commands.export_failed` / `commands.import_failed` 的具体 message 由前端直接展示。
+
 ## 事件
 
 - 命名：`domain://event` 格式
@@ -63,7 +72,7 @@
 
 核心结构体定义在 `src-tauri/src/models.rs`，前端类型在 `src/lib/ipc.ts`，二者手工对齐。
 
-`Settings` 新增 `custom_commands: CustomCommand[]`（终端命令宏）。仍走现有 `settings_get` / `settings_update`，不新增 IPC；入口生成与 PATH 同步属于设置保存的后台副作用。
+`Settings` 新增 `custom_commands: CustomCommand[]`（终端命令宏）。读写设置仍走现有 `settings_get` / `settings_update`；入口生成与 PATH 同步属于设置保存的后台副作用。跨设备迁移通过 `commands_export` / `commands_import_read` 读写文件，不引入设置写入新路径。
 
 `Settings` 新增 `calc_enabled: bool`（启动器计算器，默认 true），同样走现有设置 IPC，无数据库迁移（JSON 字段缺失时 serde 补默认）。
 

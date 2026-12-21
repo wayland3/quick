@@ -5,6 +5,7 @@
 
 use crate::error::AppError;
 use crate::models::Settings;
+use crate::services::commands_io::{self, ImportDocument};
 use crate::services::custom_commands;
 use crate::services::hotkey::{HotkeyAction, HotkeyManager};
 use crate::services::paste::PasteOptions;
@@ -127,6 +128,70 @@ pub async fn settings_reset(app: tauri::AppHandle) -> Result<Settings, AppError>
         .map_err(|e| AppError::Internal(format!("serialize defaults: {}", e)))?;
 
     settings_update(app, patch).await
+}
+
+/// 导出终端命令到文件
+///
+/// 直接从数据库读设置：读取失败必须报错，不能像缓存那样静默回退默认值
+/// （否则用户会以为备份成功，实际导出的是空列表）。
+#[tauri::command]
+pub async fn commands_export(app: tauri::AppHandle, path: String) -> Result<(), AppError> {
+    let db_path = db_path(&app)?;
+    let path = PathBuf::from(path);
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), AppError> {
+        let settings = ClipboardStorage::open_readonly_at(&db_path)
+            .map_err(|error| {
+                AppError::CommandsExportFailed(format!("打开设置库失败：{:?}", error))
+            })?
+            .try_load_settings()
+            .map_err(AppError::CommandsExportFailed)?;
+        let commands = settings.custom_commands;
+        commands_io::write_export_file(&path, &commands).map_err(AppError::CommandsExportFailed)?;
+        log::info!(
+            "commands_export: {} commands -> {}",
+            commands.len(),
+            path.display()
+        );
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("commands_export failed: {}", e)))?
+}
+
+/// 读取并校验导入文件；不落库，由前端预览确认后走 settings_update
+///
+/// 同时标出入口名会覆盖系统命令的条目，供预览弹层要求用户显式确认。
+#[tauri::command]
+pub async fn commands_import_read(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<ImportDocument, AppError> {
+    let db_path = db_path(&app)?;
+    let cache = app.state::<SettingsCache>().inner().clone();
+    let data_dir = db_path
+        .parent()
+        .map(|parent| parent.to_path_buf())
+        .ok_or_else(|| AppError::Storage("database path has no parent".to_string()))?;
+    let bin_dir = crate::platform::commands::bin_dir(&data_dir);
+    let path = PathBuf::from(path);
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<ImportDocument, AppError> {
+        let mut document =
+            commands_io::read_import_file(&path).map_err(AppError::CommandsImportFailed)?;
+        let local = cache.get_or_load(&db_path).custom_commands;
+        document.shadowed = commands_io::shadowed_entries(&document.commands, &local, &bin_dir);
+        log::info!(
+            "commands_import_read: {} commands, {} issues, {} shadowed from {}",
+            document.commands.len(),
+            document.issues.len(),
+            document.shadowed.len(),
+            path.display()
+        );
+        Ok(document)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("commands_import_read failed: {}", e)))?
 }
 
 /// 应用设置副作用；返回热键失败与其它副作用失败（R-012）

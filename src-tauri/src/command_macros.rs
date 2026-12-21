@@ -74,6 +74,20 @@ fn windows_reserved(token: &str) -> bool {
     )
 }
 
+/// shell / 解释器名不能作为导入命令的入口：
+///
+/// - PATH 被放到最前，同名入口会劫持系统命令；
+/// - Windows 上 `sh` 入口会让 quick-cli 的 `find_sh()` 找到自己，形成递归。
+///
+/// 只用于导入与前端新增校验；不参与已存设置的加载校验，
+/// 避免旧版本已配置的同类命令在升级时导致整份设置回退默认值。
+pub fn is_shell_entry_name(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "cmd" | "powershell" | "pwsh"
+    )
+}
+
 /// 把名称拆成 token；非法时返回 `None`
 pub fn parse_name(name: &str) -> Option<Vec<&str>> {
     let tokens: Vec<&str> = name.split_whitespace().collect();
@@ -238,6 +252,16 @@ mod tests {
     fn 名称忽略大小写去重() {
         let commands = vec![command("g c", "echo 1"), command("G C", "echo 2")];
         assert!(validate_custom_commands(&commands).is_err());
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 已存量的shell命令仍可通过设置校验() {
+        // 旧版本允许；设置加载校验不能因此回退默认值，导入侧单独拦截
+        assert!(validate_custom_commands(&[command("sh", "echo ok")]).is_ok());
+        assert!(is_shell_entry_name("SH"));
+        assert!(is_shell_entry_name("powershell"));
+        assert!(!is_shell_entry_name("git"));
     }
 
     #[test]

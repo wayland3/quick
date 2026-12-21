@@ -109,6 +109,8 @@ pub fn run() {
             commands::settings::settings_get,
             commands::settings::settings_update,
             commands::settings::settings_reset,
+            commands::settings::commands_export,
+            commands::settings::commands_import_read,
             commands::launcher::app_index_rebuild,
             commands::launcher::launcher_query,
             commands::launcher::launcher_execute,

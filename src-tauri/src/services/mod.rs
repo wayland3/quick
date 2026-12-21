@@ -2,6 +2,7 @@ pub mod appindex;
 pub mod calc;
 pub mod clipboard;
 pub mod commands;
+pub mod commands_io;
 pub mod convert_session;
 pub mod custom_commands;
 pub mod hotkey;

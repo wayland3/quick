@@ -1354,6 +1354,17 @@ impl ClipboardStorage {
 
     /// 读取设置；表为空或解析失败时回退默认（不写库，不阻断启动）
     pub fn load_settings(&self) -> crate::models::Settings {
+        match self.try_load_settings() {
+            Ok(settings) => settings,
+            Err(error) => {
+                log::warn!("failed to load settings, using defaults: {}", error);
+                crate::models::Settings::default()
+            }
+        }
+    }
+
+    /// 读取设置并把问题向上抛出（导出等「不能静默用默认值」的场景）
+    pub fn try_load_settings(&self) -> Result<crate::models::Settings, String> {
         use crate::models::Settings;
 
         let result: Result<Option<String>, _> = self
@@ -1364,24 +1375,16 @@ impl ClipboardStorage {
             .optional();
 
         match result {
-            Ok(Some(json)) => match serde_json::from_str::<Settings>(&json) {
-                Ok(settings) => match settings.validate() {
-                    Ok(()) => settings,
-                    Err(reason) => {
-                        log::warn!("stored settings invalid, using defaults: {}", reason);
-                        Settings::default()
-                    }
-                },
-                Err(e) => {
-                    log::warn!("failed to parse stored settings, using defaults: {}", e);
-                    Settings::default()
-                }
-            },
-            Ok(None) => Settings::default(),
-            Err(e) => {
-                log::warn!("failed to read settings, using defaults: {}", e);
-                Settings::default()
+            Ok(Some(json)) => {
+                let settings: Settings = serde_json::from_str(&json)
+                    .map_err(|error| format!("解析设置失败：{}", error))?;
+                settings
+                    .validate()
+                    .map_err(|reason| format!("设置校验失败：{}", reason))?;
+                Ok(settings)
             }
+            Ok(None) => Ok(Settings::default()),
+            Err(error) => Err(format!("读取设置失败：{}", error)),
         }
     }
 

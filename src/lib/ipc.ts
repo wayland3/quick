@@ -4,6 +4,7 @@ import type {
   ClipboardDetail,
   ClipboardListResult,
   ConvertQueryResult,
+  CustomCommand,
   Settings,
 } from './clipboard';
 import type { AppIndexRebuildResult, LauncherQueryResult } from './launcher';
@@ -48,6 +49,22 @@ export interface PinPayload {
   png_base64: string;
   width: number;
   height: number;
+}
+
+/** 命令导入文档（对应 Rust `ImportDocument`） */
+export interface CommandsImportDocument {
+  /** 已通过单条校验的命令 */
+  commands: CustomCommand[];
+  /** 条目级问题；非空时整包不可导入 */
+  issues: string[];
+  /** 入口名会覆盖 PATH 中已有的可执行文件，确认前需要用户显式勾选 */
+  shadowed: ShadowedEntry[];
+}
+
+/** 会抢占系统同名命令的入口 */
+export interface ShadowedEntry {
+  token: string;
+  path: string;
 }
 
 /** 后端错误结构 */
@@ -98,6 +115,15 @@ function handleError(err: unknown, command?: string): never {
     // 设置校验失败：展示具体字段原因（如命令名称重复），而不是泛化提示
     if (
       appError.code === 'settings.invalid' &&
+      typeof appError.message === 'string' &&
+      appError.message
+    ) {
+      throw new Error(appError.message);
+    }
+    // 命令导入导出：后端文案包含具体原因（格式不符、文件过大、写入失败），直接展示
+    if (
+      (appError.code === 'commands.export_failed' ||
+        appError.code === 'commands.import_failed') &&
       typeof appError.message === 'string' &&
       appError.message
     ) {
@@ -308,6 +334,16 @@ export const ipc = {
 
   async settingsReset(): Promise<Settings> {
     return invokeWrapper<Settings>('settings_reset');
+  },
+
+  /** 导出终端命令到指定文件（路径来自保存对话框） */
+  async commandsExport(path: string): Promise<void> {
+    return invokeWrapper<void>('commands_export', { path });
+  },
+
+  /** 读取并校验命令导入文件；不落库 */
+  async commandsImportRead(path: string): Promise<CommandsImportDocument> {
+    return invokeWrapper<CommandsImportDocument>('commands_import_read', { path });
   },
 
   async appDataDir(): Promise<string> {

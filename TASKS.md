@@ -412,5 +412,52 @@
 - 连续截图不闪上一张
 - `npm run verify` 全绿（351 Rust + 209 前端）
 
+### T-715 终端命令导入导出
+
+**状态**：🚧 实现完成，待真机手测
+
+**目标**：用 JSON 文件在不同设备之间迁移 / 备份 / 分享终端命令，不引入账号系统，也不做自动同步。
+
+**规格**：`docs/product/features/commands.md` §导入导出
+**设计**：`docs/design/features/commands.md` §9
+**评审**：`docs/reviews/T-715-design.md`
+
+**范围**
+
+- 导出：只含 `name` / `template` 的版本化文档（`format` + `version`），明文 UTF-8。
+- 导入：整份解析校验；任何非法条目整包拒绝并列出原因；空文件、UTF-16、超大文件给可操作提示。
+- 合并策略：保留本地 / 覆盖同名 / 替换全部，每次导入时选择；确认前用最新设置重算。
+- 入口冲突：导入前在 PATH 中探测同名可执行文件，预览列出并强制勾选确认。
+- 复用 `settings_update` 落库，入口与 PATH 对账不新增写入路径；错误码 `commands.export_failed` / `commands.import_failed` 直传后端文案。
+
+**切片**
+
+1. [x] **T-715a 文档模型与解析**
+   - `services/commands_io.rs`：`encode_export` / `parse_import` / 文件读写、1MB/UTF-16/0600
+   - 单条校验复用 `validate_custom_commands`，列表级问题一次收集；导入名称折叠空白
+   - 导入与前端新增拦截 shell / 解释器入口（`sh`、`bash`、`cmd`、`powershell` 等）；设置加载校验保持兼容
+2. [x] **T-715b IPC 与导出读取**
+   - `commands_export`（`try_load_settings` 直读，失败报错）、`commands_import_read`
+   - `platform::commands::find_executable_in_path` 入口冲突探测 + 单测
+3. [x] **T-715c 设置页交互**
+   - 命令页「导入命令 / 导出命令」、预览弹层、三种策略、问题清单、入口冲突勾选
+   - `mergeImportedCommands` / `previewImportedCommands` / `validateCustomCommandList` 纯函数与测试
+4. [x] **T-715d 文档与验证**
+   - product / design / IPC / settings / RELEASE-TEST 同步
+   - `npm run verify` 全绿（369 Rust + 234 前端）
+5. [ ] **T-715e 真机手测**
+   - Win 导出 → 新数据目录导入 → `g p` / `g c` 可执行；二次导入无变化
+   - 覆盖 / 替换全部、非法/空/超大/UTF-16 文件、50 条上限、入口冲突勾选
+   - Linux 导入 Windows 导出的文件
+
+**验收**
+
+- 导出的 JSON 能在另一台设备导入并正常生成入口
+- 非法条目整包拒绝且原因逐条可见；空文件不会清空命令
+- 入口会覆盖系统命令时必须勾选确认
+- `npm run verify` 全绿
+
+**实现备注（2026-12-21）**：交叉评审 general 结论 PASS WITH CHANGES（2 BLOCKER / 8 MAJOR），已修复 PATH 抢占、issues 收集、替换全部语义、导出静默空列表、UTF-16/超大文件、名称规范化等；详见 `docs/reviews/T-715-design.md`。实现复查又修 2 MAJOR（本地遗留 `sh` 卡死导入、1MB 限制先整文件读入）与 6 MINOR（覆盖旧文件权限、导出错误码、replaceAll 计数、PATHEXT、applyImport 守卫、测试缺口）。`settings_update` 返回成功只代表落库，入口/PATH 对账失败走 `settings://changed.errors` 横幅。
+
 
 

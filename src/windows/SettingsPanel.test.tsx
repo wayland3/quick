@@ -1,12 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { listen } from '@tauri-apps/api/event';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { SettingsPanel } from './SettingsPanel';
 import { ipc } from '../lib/ipc';
+import type { CommandsImportDocument } from '../lib/ipc';
 import type { Settings } from '../lib/clipboard';
 
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(() => Promise.resolve(() => undefined)),
+}));
+
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  open: vi.fn(),
+  save: vi.fn(),
 }));
 
 vi.mock('../lib/ipc', () => ({
@@ -18,6 +25,8 @@ vi.mock('../lib/ipc', () => ({
     hotkeyResume: vi.fn(),
     appDataDir: vi.fn(),
     appDataDirOpen: vi.fn(),
+    commandsExport: vi.fn(),
+    commandsImportRead: vi.fn(),
   },
 }));
 
@@ -492,6 +501,256 @@ describe('设置窗口命令页', () => {
     });
 
     expect(screen.getByText(/请重新打开 cmd \/ 终端/)).toBeDefined();
+  });
+
+  async function openImportDialog(document: CommandsImportDocument) {
+    vi.mocked(openDialog).mockResolvedValue('C:\\tmp\\commands.json');
+    vi.mocked(ipc.commandsImportRead).mockResolvedValue(document);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '导入命令' }));
+    });
+    await waitFor(() => expect(screen.getByRole('dialog')).toBeDefined());
+    return screen.getByRole('dialog');
+  }
+
+  it('导出命令时选择路径并调用后端', async () => {
+    vi.mocked(ipc.settingsGet).mockResolvedValue({
+      ...settings,
+      custom_commands: [{ name: 'g c', template: 'git status' }],
+    });
+    vi.mocked(saveDialog).mockResolvedValue('C:\\tmp\\quick-commands.json');
+    vi.mocked(ipc.commandsExport).mockResolvedValue(undefined);
+
+    await openCommandsTab();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '导出命令' }));
+    });
+
+    await waitFor(() =>
+      expect(ipc.commandsExport).toHaveBeenCalledWith('C:\\tmp\\quick-commands.json'),
+    );
+  });
+
+  it('没有命令时禁用导出', async () => {
+    await openCommandsTab();
+
+    expect(
+      (screen.getByRole('button', { name: '导出命令' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it('默认导入策略只追加新命令，冲突保留本地', async () => {
+    const local = [{ name: 'g c', template: 'git add .' }];
+    const incoming = [
+      { name: 'g c', template: 'git status' },
+      { name: 'g m', template: 'git merge "$1"' },
+    ];
+    const merged = [local[0]!, incoming[1]!];
+    vi.mocked(ipc.settingsGet).mockResolvedValue({ ...settings, custom_commands: local });
+    vi.mocked(ipc.settingsUpdate).mockResolvedValue({ ...settings, custom_commands: merged });
+
+    await openCommandsTab();
+    const dialog = await openImportDialog({
+      commands: incoming,
+      issues: [],
+      shadowed: [],
+    });
+
+    expect(within(dialog).getByText(/新增 1 条/)).toBeDefined();
+    expect(within(dialog).getByText('保留本地')).toBeDefined();
+    expect(within(dialog).getByText('新增')).toBeDefined();
+
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: '确认导入' }));
+    });
+
+    await waitFor(() =>
+      expect(ipc.settingsUpdate).toHaveBeenCalledWith({ custom_commands: merged }),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('切换为覆盖策略后同名命令以导入内容为准', async () => {
+    const local = [{ name: 'g c', template: 'git add .' }];
+    const incoming = [{ name: 'g c', template: 'git status' }];
+    vi.mocked(ipc.settingsGet).mockResolvedValue({ ...settings, custom_commands: local });
+    vi.mocked(ipc.settingsUpdate).mockResolvedValue({
+      ...settings,
+      custom_commands: incoming,
+    });
+
+    await openCommandsTab();
+    const dialog = await openImportDialog({
+      commands: incoming,
+      issues: [],
+      shadowed: [],
+    });
+
+    fireEvent.click(within(dialog).getByLabelText('合并，冲突用导入内容覆盖'));
+    expect(within(dialog).getByText(/覆盖 1 条/)).toBeDefined();
+    expect(within(dialog).getByText('覆盖')).toBeDefined();
+
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: '确认导入' }));
+    });
+
+    await waitFor(() =>
+      expect(ipc.settingsUpdate).toHaveBeenCalledWith({ custom_commands: incoming }),
+    );
+  });
+
+  it('有非法条目时整份不可导入', async () => {
+    await openCommandsTab();
+    const dialog = await openImportDialog({
+      commands: [],
+      issues: ['第 1 条：命令「g c」的执行内容不能为空'],
+      shadowed: [],
+    });
+
+    expect(within(dialog).getByText(/整份文件不会被导入/)).toBeDefined();
+    expect(within(dialog).getByText(/第 1 条/)).toBeDefined();
+    expect(within(dialog).queryByRole('button', { name: '确认导入' })).toBeNull();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(ipc.settingsUpdate).not.toHaveBeenCalled();
+  });
+
+  it('入口会覆盖系统命令时必须勾选确认', async () => {
+    const incoming = [{ name: 'git', template: 'git --version' }];
+    vi.mocked(ipc.settingsGet).mockResolvedValue({ ...settings, custom_commands: [] });
+
+    await openCommandsTab();
+    const dialog = await openImportDialog({
+      commands: incoming,
+      issues: [],
+      shadowed: [
+        { token: 'git', path: 'C:\\Program Files\\Git\\cmd\\git.exe' },
+      ],
+    });
+
+    expect(within(dialog).getByText(/会覆盖系统中的同名命令/)).toBeDefined();
+    const confirm = within(dialog).getByRole('button', {
+      name: '确认导入',
+    }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+
+    fireEvent.click(
+      within(dialog).getByLabelText('我知道这些入口会优先于系统命令'),
+    );
+    expect(confirm.disabled).toBe(false);
+  });
+
+  it('空导入文件不提供确认，避免误清空命令', async () => {
+    await openCommandsTab();
+    const dialog = await openImportDialog({
+      commands: [],
+      issues: [],
+      shadowed: [],
+    });
+
+    expect(within(dialog).getByText(/文件里没有命令/)).toBeDefined();
+    const confirm = within(dialog).getByRole('button', {
+      name: '确认导入',
+    }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+  });
+
+  it('读取导入文件失败时展示后端文案', async () => {
+    vi.mocked(openDialog).mockResolvedValue('C:\\tmp\\bad.json');
+    vi.mocked(ipc.commandsImportRead).mockRejectedValue(
+      new Error('导入命令失败：不是有效的 JSON'),
+    );
+
+    await openCommandsTab();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '导入命令' }));
+    });
+
+    await waitFor(() =>
+      expect(screen.getByText('导入命令失败：不是有效的 JSON')).toBeDefined(),
+    );
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('本地遗留的 shell 命令不阻塞合法导入', async () => {
+    const local = [{ name: 'sh', template: 'ls' }];
+    const incoming = [{ name: 'g c', template: 'git status' }];
+    const merged = [...local, ...incoming];
+    vi.mocked(ipc.settingsGet).mockResolvedValue({ ...settings, custom_commands: local });
+    vi.mocked(ipc.settingsUpdate).mockResolvedValue({
+      ...settings,
+      custom_commands: merged,
+    });
+
+    await openCommandsTab();
+    const dialog = await openImportDialog({
+      commands: incoming,
+      issues: [],
+      shadowed: [],
+    });
+
+    const confirm = within(dialog).getByRole('button', {
+      name: '确认导入',
+    }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(confirm);
+    });
+    await waitFor(() =>
+      expect(ipc.settingsUpdate).toHaveBeenCalledWith({ custom_commands: merged }),
+    );
+  });
+
+  it('合并后与本地首词大小写冲突时禁用确认', async () => {
+    const local = [{ name: 'g p', template: 'git push' }];
+    vi.mocked(ipc.settingsGet).mockResolvedValue({ ...settings, custom_commands: local });
+
+    await openCommandsTab();
+    const dialog = await openImportDialog({
+      commands: [{ name: 'G c', template: 'git status' }],
+      issues: [],
+      shadowed: [],
+    });
+
+    expect(
+      within(dialog).getByText(/同一入口的命令首词大小写需一致/),
+    ).toBeDefined();
+    expect(
+      (
+        within(dialog).getByRole('button', {
+          name: '确认导入',
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(ipc.settingsUpdate).not.toHaveBeenCalled();
+  });
+
+  it('导入保存失败时保留弹层并显示错误', async () => {
+    const incoming = [{ name: 'g c', template: 'git status' }];
+    vi.mocked(ipc.settingsGet).mockResolvedValue({ ...settings, custom_commands: [] });
+    vi.mocked(ipc.settingsUpdate).mockRejectedValue(
+      new Error('设置不合法：命令名称冲突'),
+    );
+
+    await openCommandsTab();
+    const dialog = await openImportDialog({
+      commands: incoming,
+      issues: [],
+      shadowed: [],
+    });
+
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: '确认导入' }));
+    });
+
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole('dialog')).getByText('设置不合法：命令名称冲突'),
+      ).toBeDefined(),
+    );
+    expect(screen.getByRole('dialog')).toBeDefined();
   });
 });
 

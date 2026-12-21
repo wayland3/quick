@@ -41,7 +41,7 @@
 
 ## 终端命令页
 
-「命令」页编辑 `Settings.custom_commands`，走通用 `onUpdate('custom_commands', …)` 保存链路。保存后由 `settings_update` 的 `apply_side_effects` 调用 `services::custom_commands::reconcile` 重建 CLI 入口与 PATH；失败不回滚设置，错误通过 `settings://changed.errors` 提示；首次新增 PATH 通过 `settings://changed.notices` 提示重开终端。实现细节见 `docs/design/features/commands.md`。
+「命令」页编辑 `Settings.custom_commands`，走通用 `onUpdate('custom_commands', …)` 保存链路。保存后由 `settings_update` 的 `apply_side_effects` 调用 `services::custom_commands::reconcile` 重建 CLI 入口与 PATH；失败不回滚设置，错误通过 `settings://changed.errors` 提示；首次新增 PATH 通过 `settings://changed.notices` 提示重开终端。导入/导出走 `commands_export` / `commands_import_read`，文件格式、整包拒绝与合并策略见 `docs/design/features/commands.md` §9。
 
 行内编辑器的「执行内容」是自适应高度的 textarea：`useLayoutEffect` 在每次内容变化后先 `height='auto'` 再读 `scrollHeight`，高度取 `min(scrollHeight, 320px)`；到上限后靠 `overflow-y-auto` 在框内滚动。关掉手动拖拽（`resize-none`），避免拖拽高度被下一次输入覆盖。jsdom 没有布局，组件测试用 `Object.defineProperty` 给 `scrollHeight` 打桩验证高度计算。
 

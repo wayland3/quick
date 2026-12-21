@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   MAX_COMMAND_TEMPLATE_BYTES,
+  mergeImportedCommands,
   normalizeCommandName,
+  previewImportedCommands,
   upsertCustomCommand,
   utf8ByteLength,
   validateCustomCommand,
+  validateCustomCommandList,
 } from './commands';
 import type { CustomCommand } from './clipboard';
 
@@ -70,6 +73,28 @@ describe('validateCustomCommand', () => {
     expect(
       validateCustomCommand([], { name: 'lpt1 x', template: 'ls' }, null),
     ).toBe('CON、NUL 等 Windows 设备名不能作为命令名');
+  });
+
+  it('shell / 解释器入口被拒绝', () => {
+    for (const name of ['sh', 'Bash', 'cmd', 'powershell', 'pwsh']) {
+      expect(validateCustomCommand([], { name, template: 'ls' }, null)).toBe(
+        'sh、bash 等 shell 入口不能作为命令名',
+      );
+    }
+  });
+
+  it('旧版本已有的 shell 命令可继续编辑，改名仍被拒绝', () => {
+    const legacy: CustomCommand[] = [
+      { name: 'sh', template: 'ls' },
+      { name: 'g c', template: 'git status' },
+    ];
+    expect(validateCustomCommand(legacy, legacy[0]!, 0)).toBeNull();
+    expect(validateCustomCommand(legacy, { name: 'bash', template: 'ls' }, 0)).toBe(
+      'sh、bash 等 shell 入口不能作为命令名',
+    );
+    expect(
+      validateCustomCommand(legacy, { name: 'sh c', template: 'ls' }, null),
+    ).toBe('sh、bash 等 shell 入口不能作为命令名');
   });
 
   it('与已有命令重名时拒绝（忽略大小写与多余空白）', () => {
@@ -150,5 +175,120 @@ describe('upsertCustomCommand', () => {
   it('索引越界时原样返回', () => {
     const draft: CustomCommand = { name: 'g x', template: 'ls' };
     expect(upsertCustomCommand(EXISTING, draft, 9)).toBe(EXISTING);
+  });
+});
+
+describe('validateCustomCommandList', () => {
+  it('合法列表通过', () => {
+    expect(validateCustomCommandList(EXISTING)).toBeNull();
+  });
+
+  it('超过 50 条时拒绝', () => {
+    const full = Array.from({ length: 51 }, (_, index) => ({
+      name: `g${index}`,
+      template: 'git status',
+    }));
+    expect(validateCustomCommandList(full)).toBe('自定义命令最多 50 条');
+  });
+
+  it('重复名称带出命令名，便于预览定位', () => {
+    expect(
+      validateCustomCommandList([
+        { name: 'g c', template: 'ls' },
+        { name: 'G C', template: 'ls' },
+      ]),
+    ).toBe('命令「g c」：命令名称重复');
+  });
+
+  it('旧配置里的 shell 命令不阻塞整表校验', () => {
+    expect(
+      validateCustomCommandList([
+        { name: 'sh', template: 'ls' },
+        { name: 'g c', template: 'git status' },
+      ]),
+    ).toBeNull();
+  });
+
+  it('合并后与本地首词大小写冲突时拒绝', () => {
+    expect(
+      validateCustomCommandList([
+        { name: 'g p', template: 'ls' },
+        { name: 'G c', template: 'ls' },
+      ]),
+    ).toBe('命令「g p」：同一入口的命令首词大小写需一致');
+  });
+});
+
+describe('previewImportedCommands', () => {
+  it('区分新增、冲突与无变化（忽略大小写与空白）', () => {
+    const rows = previewImportedCommands(EXISTING, [
+      { name: ' G  C ', template: 'git status' },
+      { name: 'g p', template: 'git push' },
+      { name: 'g m', template: 'git merge "$1"' },
+    ]);
+
+    expect(rows.map((row) => row.status)).toEqual(['conflict', 'identical', 'new']);
+    expect(rows[0]!.command.name).toBe(' G  C ');
+  });
+
+  it('本地为空时全部是新增', () => {
+    const rows = previewImportedCommands([], EXISTING);
+    expect(rows.every((row) => row.status === 'new')).toBe(true);
+  });
+});
+
+describe('mergeImportedCommands', () => {
+  const incoming: CustomCommand[] = [
+    { name: 'g c', template: 'git status' },
+    { name: 'g p', template: 'git push' },
+    { name: 'g m', template: 'git merge "$1"' },
+  ];
+
+  it('keepLocal 只追加新命令，冲突保留本地', () => {
+    const result = mergeImportedCommands(EXISTING, incoming, 'keepLocal');
+
+    expect(result.commands.map((command) => command.name)).toEqual(['g c', 'g p', 'g m']);
+    expect(result.commands[0]!.template).toBe(EXISTING[0]!.template);
+    expect(result.commands[2]!.template).toBe('git merge "$1"');
+    expect(result).toMatchObject({ added: 1, replaced: 0, kept: 1, identical: 1, total: 3 });
+  });
+
+  it('overwrite 原位替换同名冲突且保持顺序', () => {
+    const result = mergeImportedCommands(EXISTING, incoming, 'overwrite');
+
+    expect(result.commands.map((command) => command.name)).toEqual(['g c', 'g p', 'g m']);
+    expect(result.commands[0]!.template).toBe('git status');
+    expect(result).toMatchObject({ added: 1, replaced: 1, kept: 0, identical: 1, total: 3 });
+  });
+
+  it('replaceAll 完全以导入列表为准', () => {
+    const result = mergeImportedCommands(EXISTING, incoming, 'replaceAll');
+
+    expect(result.commands).toEqual(incoming);
+    expect(result.total).toBe(3);
+    expect(result).toMatchObject({ added: 1, replaced: 1, kept: 0, identical: 1 });
+  });
+
+  it('导入列表为空时合并策略不变，replaceAll 清空', () => {
+    for (const strategy of ['keepLocal', 'overwrite'] as const) {
+      const result = mergeImportedCommands(EXISTING, [], strategy);
+      expect(result.commands).toEqual(EXISTING);
+      expect(result.total).toBe(EXISTING.length);
+    }
+    // UI 会禁用空文件导入；纯函数保持 replaceAll 的字面语义
+    const replaced = mergeImportedCommands(EXISTING, [], 'replaceAll');
+    expect(replaced.commands).toEqual([]);
+    expect(replaced.total).toBe(0);
+  });
+
+  it('不修改本地与导入入参', () => {
+    const local = [{ name: 'g c', template: 'git status' }];
+    const imported = [{ name: 'g c', template: 'git stash' }];
+    const result = mergeImportedCommands(local, imported, 'overwrite');
+
+    expect(local[0]!.template).toBe('git status');
+    expect(imported[0]!.template).toBe('git stash');
+    expect(result.commands[0]!.template).toBe('git stash');
+    expect(result.commands[0]).not.toBe(imported[0]);
   });
 });
